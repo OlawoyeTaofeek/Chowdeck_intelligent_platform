@@ -1,0 +1,50 @@
+[project]
+name = "chowdeck-intelligent-platform"
+version = "0.1.0"
+description = "Production-style data engineering and AI analytics platform"
+readme = "README.md"
+authors = [
+    { name = "OlawoyeTaofeek", email = "habephe21@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg[binary,pool]>=3.2",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.6",
+    "faker>=37.0",
+    "python-dotenv>=1.0",
+    "dbt>=2.0.13",
+    "dbt-duckdb>=1.11.1",
+    "pyarrow>=26.0.1",
+    "pandas>=3.1.1",
+    "pyspark>=4.3.0",
+    "pyiceberg>=0.12.0",
+    "great-expectations[s3]>=1.25.0",
+    "minio>=7.2.20",
+    "apache-airflow>=3.4.0",
+    "apache-airflow-providers-amazon>=9.41.0",
+]
+
+[project.scripts]
+chowdeck-intelligent-platform = "chowdeck_intelligent_platform:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

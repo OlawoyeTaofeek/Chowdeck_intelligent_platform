@@ -1,0 +1,238 @@
+
+# ============================================================
+# CHOWDECK INTELLIGENCE PLATFORM
+# Central Application Configuration
+# ============================================================
+
+project:
+  name: chowdeck-intelligence-platform
+  version: "1.0.0"
+  environment: ${APP_ENV:-local}
+  description: >
+    End-to-end food delivery data engineering,
+    analytics engineering, and intelligent analytics platform.
+
+
+# ============================================================
+# DATABASE CONFIGURATION
+# ============================================================
+
+database:
+  postgres:
+    enabled: true
+    host: ${POSTGRES_HOST:-localhost}
+    port: ${POSTGRES_PORT:-5432}
+    database: ${POSTGRES_DB:-chowdeck}
+    user: ${POSTGRES_USER:-chowdeck}
+    password: ${POSTGRES_PASSWORD}
+    schema: public
+
+    pool:
+      min_size: 5
+      max_size: 20
+      timeout: 30
+
+    connection:
+      connect_timeout: 10
+      application_name: chowdeck-platform
+
+  duckdb:
+    enabled: true
+    path: data/warehouse/chowdeck.duckdb
+    threads: 4
+    memory_limit: 4GB
+
+
+# ============================================================
+# DATA GENERATION
+# ============================================================
+
+data_generation:
+  enabled: true
+  seed: 42
+  batch_size: 10000
+  locale: en_NG
+
+  volumes:
+    customers: 10000
+    restaurants: 1000
+    menu_items: 50000
+    orders: 500000
+    order_items: 10000000
+    payments: 500000
+    deliveries: 500000
+
+  relationships:
+    orders_per_customer_max: 100
+
+    menu_items_per_restaurant:
+      min: 10
+      max: 100
+
+    order_items_per_order:
+      min: 1
+      max: 40
+
+  behavior:
+    include_cancelled_orders: true
+    include_failed_payments: true
+    include_delayed_deliveries: true
+    include_restaurant_ratings: true
+
+
+# ============================================================
+# DATA INGESTION
+# ============================================================
+
+ingestion:
+  enabled: true
+  target_layer: raw
+
+  batch_size: 10000
+  load_strategy: bulk
+  write_mode: append
+
+  retry:
+    max_attempts: 3
+    delay_seconds: 5
+
+  checkpoint:
+    enabled: true
+    directory: data/checkpoints
+
+  idempotency:
+    enabled: true
+    strategy: batch_id
+    ledger_table: ingestion_batches
+    track_processed_batches: true
+    prevent_duplicate_batches: true
+
+  audit:
+    enabled: true
+    track_record_counts: true
+    track_batch_status: true
+    track_execution_time: true
+
+
+# ============================================================
+# DATA WAREHOUSE
+# ============================================================
+
+warehouse:
+  enabled: true
+  engine: duckdb
+
+  schemas:
+    raw: raw
+    staging: staging
+    intermediate: intermediate
+    marts: marts
+
+  materialization:
+    default: table
+
+    incremental:
+      default_strategy: merge
+      on_schema_change: sync_all_columns
+
+  loading:
+    default_mode: incremental
+    batch_size: 10000
+
+    deduplication:
+      enabled: true
+      strategy: latest_record
+
+      ordering:
+        - updated_at
+        - ingested_at
+        - source_sequence
+
+      null_handling: fallback
+
+  history:
+    preserve_raw_history: true
+    track_source_changes: true
+
+  audit:
+    enabled: true
+    track_inserted_records: true
+    track_updated_records: true
+    track_deleted_records: true
+    track_execution_time: true
+
+
+# ============================================================
+# ORCHESTRATION
+# ============================================================
+
+orchestration:
+  enabled: true
+  scheduler: airflow
+  timezone: Africa/Lagos
+
+  defaults:
+    retries: 2
+    retry_delay_seconds: 300
+    catchup: false
+    max_active_runs: 1
+
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+logging:
+  level: INFO
+  format: json
+
+  console:
+    enabled: true
+
+  file:
+    enabled: true
+    path: logs/chowdeck.log
+    rotation: 10MB
+    retention: 7
+
+
+# ============================================================
+# STORAGE
+# ============================================================
+
+storage:
+  local:
+    enabled: true
+
+    directories:
+      data: data
+      raw: data/raw
+      processed: data/processed
+      warehouse: data/warehouse
+      checkpoints: data/checkpoints
+      logs: logs
+
+
+# ============================================================
+# MONITORING
+# ============================================================
+
+monitoring:
+  enabled: true
+
+  pipeline:
+    track_runs: true
+    track_execution_time: true
+    track_success_rate: true
+
+  data_quality:
+    enabled: true
+    track_null_values: true
+    track_duplicate_records: true
+    track_referential_integrity: true
+
+  metrics:
+    track_records_processed: true
+    track_records_failed: true
+    track_records_inserted: true
+    track_records_updated: true
