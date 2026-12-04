@@ -134,18 +134,36 @@ def run(
     dsn: str | None,
     fresh: bool = False,
     until_batch: int | None = None,
+    next_batches: int | None = None,
     dry_run: bool = False,
     log: Log = print,
 ) -> dict[str, int]:
-    """Generate (and unless dry_run, load) data. Returns rows per table."""
-    last_batch = config.batch_count if until_batch is None else until_batch
-    if not 1 <= last_batch <= config.batch_count:
+    """Generate (and unless dry_run, load) data. Returns rows per table.
+
+    ``until_batch``: stop after that batch number. ``next_batches``: load that
+    many batches beyond what is already loaded (what a scheduler calls).
+    """
+    if until_batch is not None and next_batches is not None:
+        raise GenerationError("Use either --until-batch or --next, not both")
+    if until_batch is not None and not 1 <= until_batch <= config.batch_count:
         raise GenerationError(f"--until-batch must be between 1 and {config.batch_count}")
+    if next_batches is not None and next_batches < 1:
+        raise GenerationError("--next must be at least 1")
 
     writer = None if dry_run else PostgresWriter(dsn or "")
     try:
         path = state_path(config, dry_run)
         state = _open_state(config, writer, path, fresh or dry_run, log)
+        if next_batches is not None:
+            done = state.get_completed_batches("orders")
+            if done >= config.batch_count:
+                log(
+                    f"All {config.batch_count} batches are already loaded: the simulation "
+                    "has reached its end date. Use a bigger profile or --fresh to start over."
+                )
+            last_batch = min(done + next_batches, config.batch_count)
+        else:
+            last_batch = config.batch_count if until_batch is None else until_batch
         return _run(config, state, writer, last_batch, log)
     except StateError as exc:
         raise GenerationError(str(exc)) from exc

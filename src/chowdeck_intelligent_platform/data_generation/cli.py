@@ -40,6 +40,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop after time batch N (load the source incrementally). Default: all batches.",
     )
     parser.add_argument(
+        "--next",
+        type=int,
+        default=None,
+        metavar="N",
+        dest="next_batches",
+        help="Load the next N time batches after the ones already loaded (for schedulers).",
+    )
+    parser.add_argument(
         "--fresh",
         action="store_true",
         help="Empty the 19 app tables and the state file, then start a new run.",
@@ -77,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             dsn=None if args.dry_run else settings.dsn,
             fresh=args.fresh,
             until_batch=args.until_batch,
+            next_batches=args.next_batches,
             dry_run=args.dry_run,
         )
     except DataValidationError as exc:

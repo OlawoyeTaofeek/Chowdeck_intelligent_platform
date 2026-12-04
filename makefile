@@ -19,7 +19,7 @@ PROFILE ?= small
 .PHONY: help bootstrap env install \
         up down restart ps logs psql db-reset \
         migrate migrate-status migrate-plan erd \
-        generate generate-fresh generate-dry \
+        generate generate-next generate-fresh generate-dry \
         lint format test check clean
 
 ##@ Setup
@@ -81,6 +81,9 @@ GEN := $(UV) python -m $(PKG).data_generation.cli --profile $(PROFILE)
 
 generate: ## Generate + load data, resuming if interrupted (PROFILE=small|dev|full|stress, UNTIL=N to stop after batch N)
 	$(GEN) $(if $(UNTIL),--until-batch $(UNTIL))
+
+generate-next: ## Load just the next time batch (one simulated week) - what a scheduler runs (N=2 for more)
+	$(GEN) --next $(or $(N),1)
 
 generate-fresh: ## Empty the app tables and regenerate from scratch (PROFILE=..., UNTIL=N)
 	$(GEN) --fresh $(if $(UNTIL),--until-batch $(UNTIL))
