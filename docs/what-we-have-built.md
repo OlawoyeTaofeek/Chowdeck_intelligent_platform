@@ -456,12 +456,19 @@ Verified working (2026-12-04):
 - Polaris: bootstrap, catalog `chowdeck`, grants, namespaces. Both one-shots re-run cleanly.
 - Marquez API and UI.
 - OpenMetadata 2.1.1 server, search, and admin login.
+- Spark: all five containers healthy; the smoke notebook ran end to end through JupyterLab:
+  - 2,954 orders read from Postgres and written as Iceberg `lakehouse.sandbox.orders_smoke`:
+    21 Parquet files, partitioned by day, in `s3://lakehouse/iceberg/sandbox/`;
+  - snapshots and files metadata tables;
+  - time travel: 2,647 rows after deleting cancelled orders, 2,954 as of the first snapshot.
+- Lineage arrived in Marquez automatically: job
+  `atomic_replace_table_as_select.sandbox_orders_smoke`, input `chowdeck.app.orders` (namespace
+  `postgres://postgres:5432`), output `iceberg/sandbox/orders_smoke`.
+- The History Server lists the `chowdeck-spark-connect` application.
 
-Not yet verified (in progress):
-- The Spark image was still building (large jar downloads through the antivirus proxy). Then:
-  `make up-spark` and running the smoke notebook end to end, including the lineage graph in
-  Marquez.
-- `uv sync` with the pinned `pyspark[connect]==4.1.4`.
+Not yet verified:
+- Running the notebook from VS Code on the host venv. The same code is proven in JupyterLab, and
+  this only needs `uv sync` to finish installing `pyspark[connect]==4.1.4` and `ipykernel`.
 
 ---
 
