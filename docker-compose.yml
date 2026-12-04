@@ -230,6 +230,385 @@ services:
     networks:
       - backend
 
+  # ===========================================================================
+  # Platform database: one Postgres for the platform's own metadata
+  # (Polaris catalog, Marquez lineage, OpenMetadata; Airflow later), one
+  # database + owner per service. Kept apart from the source `postgres`.
+  # ===========================================================================
+  platform-db:
+    image: postgres:17
+    container_name: chowdeck-platform-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: ${PLATFORM_DB_PASSWORD:?PLATFORM_DB_PASSWORD must be set}
+      POSTGRES_DB: postgres
+      POLARIS_DB_PASSWORD: ${POLARIS_DB_PASSWORD:?POLARIS_DB_PASSWORD must be set}
+      MARQUEZ_DB_PASSWORD: ${MARQUEZ_DB_PASSWORD:?MARQUEZ_DB_PASSWORD must be set}
+      OPENMETADATA_DB_PASSWORD: ${OPENMETADATA_DB_PASSWORD:?OPENMETADATA_DB_PASSWORD must be set}
+    volumes:
+      - platform_db_data:/var/lib/postgresql/data
+      - ./docker/platform-db/init.sh:/docker-entrypoint-initdb.d/10-platform-databases.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  # ===========================================================================
+  # Iceberg catalog: Apache Polaris (Iceberg REST catalog, same API as
+  # Snowflake Open Catalog). Tables live in s3://lakehouse/iceberg, the
+  # catalog state in platform-db. API: http://127.0.0.1:8181/api/catalog
+  # ===========================================================================
+  polaris-bootstrap:
+    # One-shot: creates the Polaris schema and the realm's root principal.
+    image: apache/polaris-admin-tool:1.9.1
+    container_name: chowdeck-polaris-bootstrap
+    restart: "no"
+    environment: &polaris-db-env
+      POLARIS_PERSISTENCE_TYPE: relational-jdbc
+      POLARIS_PERSISTENCE_RELATIONAL_JDBC_DATABASE_TYPE: postgresql
+      QUARKUS_DATASOURCE_JDBC_URL: jdbc:postgresql://platform-db:5432/polaris?currentSchema=polaris
+      QUARKUS_DATASOURCE_USERNAME: polaris
+      QUARKUS_DATASOURCE_PASSWORD: ${POLARIS_DB_PASSWORD}
+    command:
+      - bootstrap
+      - --realm=POLARIS
+      - --credential=POLARIS,${POLARIS_ROOT_CLIENT_ID:?POLARIS_ROOT_CLIENT_ID must be set},${POLARIS_ROOT_CLIENT_SECRET:?POLARIS_ROOT_CLIENT_SECRET must be set}
+    depends_on:
+      platform-db:
+        condition: service_healthy
+    logging: *default-logging
+    networks:
+      - backend
+
+  polaris:
+    image: apache/polaris:1.9.1
+    container_name: chowdeck-polaris
+    restart: unless-stopped
+    environment:
+      <<: *polaris-db-env
+      POLARIS_REALM_CONTEXT_REALMS: POLARIS
+      QUARKUS_OTEL_SDK_DISABLED: "true"
+      # Local dev: accept the generated token-signing key and dev settings.
+      polaris.readiness.ignore-severe-issues: "true"
+      # Polaris reads/writes Iceberg metadata files itself, as the pipeline user.
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${MINIO_LAKEHOUSE_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_LAKEHOUSE_SECRET_KEY}
+    ports:
+      - "127.0.0.1:${POLARIS_PORT:-8181}:8181"   # Iceberg REST + management API
+    depends_on:
+      polaris-bootstrap:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "http://localhost:8182/q/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  polaris-init:
+    # One-shot, idempotent: catalog "chowdeck", grants, namespaces bronze/silver/gold.
+    image: curlimages/curl:8.17.0
+    container_name: chowdeck-polaris-init
+    restart: "no"
+    environment:
+      POLARIS_ROOT_CLIENT_ID: ${POLARIS_ROOT_CLIENT_ID}
+      POLARIS_ROOT_CLIENT_SECRET: ${POLARIS_ROOT_CLIENT_SECRET}
+    volumes:
+      - ./docker/polaris/init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+    depends_on:
+      polaris:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    logging: *default-logging
+    networks:
+      - backend
+
+  # ===========================================================================
+  # Spark (profile "spark"): standalone cluster + History Server + Spark
+  # Connect + JupyterLab, all from one image (docker/spark/Dockerfile).
+  #   make up-spark
+  #   Master UI     http://127.0.0.1:8090     workers, running/finished apps
+  #   Worker UI     http://127.0.0.1:8091     executors, their logs
+  #   Driver UI     http://127.0.0.1:4040     live jobs/stages/SQL of the Spark Connect session
+  #   History UI    http://127.0.0.1:18080    every app, after it has finished
+  #   Spark Connect sc://127.0.0.1:15002      notebooks in VS Code (uv venv) connect here
+  #   JupyterLab    http://127.0.0.1:8888     token: JUPYTER_TOKEN
+  # ===========================================================================
+  spark-master: &spark
+    build:
+      context: ./docker            # shared context: picks up docker/certs/
+      dockerfile: spark/Dockerfile
+    image: chowdeck/spark:4.1.4
+    container_name: chowdeck-spark-master
+    hostname: spark-master
+    profiles: ["spark"]
+    restart: unless-stopped
+    command: ["master"]
+    environment: &spark-env
+      SPARK_PUBLIC_DNS: localhost   # UI links between master/worker open on the host
+      AWS_ACCESS_KEY_ID: ${MINIO_LAKEHOUSE_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_LAKEHOUSE_SECRET_KEY}
+      AWS_REGION: us-east-1
+      POLARIS_CREDENTIAL: ${POLARIS_ROOT_CLIENT_ID}:${POLARIS_ROOT_CLIENT_SECRET}
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://localhost:8090"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  spark-worker:
+    <<: *spark
+    container_name: chowdeck-spark-worker
+    hostname: spark-worker
+    command: ["worker"]
+    environment:
+      <<: *spark-env
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-4}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-3g}
+    ports:
+      - "127.0.0.1:8091:8091"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://localhost:8091"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  spark-history:
+    <<: *spark
+    container_name: chowdeck-spark-history
+    hostname: spark-history
+    command: ["history"]
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - spark_events:/opt/spark/events
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://localhost:18080"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  spark-connect:
+    <<: *spark
+    container_name: chowdeck-spark-connect
+    hostname: spark-connect
+    command: ["connect", "--driver-memory", "1g"]
+    ports:
+      - "127.0.0.1:15002:15002"   # Spark Connect (gRPC)
+      - "127.0.0.1:4040:4040"     # live Spark UI of this driver
+    volumes:
+      - spark_events:/opt/spark/events
+    depends_on:
+      spark-worker:
+        condition: service_healthy
+      polaris-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/15002"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  jupyter:
+    <<: *spark
+    container_name: chowdeck-jupyter
+    hostname: jupyter
+    command: ["jupyter"]
+    environment:
+      <<: *spark-env
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:?JUPYTER_TOKEN must be set}
+      # SparkSession.builder.getOrCreate() goes through Spark Connect.
+      SPARK_REMOTE: sc://spark-connect:15002
+      # Notebooks can import the project package (src/) directly.
+      PYTHONPATH: /home/spark/src:/opt/spark/python:/opt/spark/python/lib/py4j-src.zip
+      POSTGRES_DB: ${POSTGRES_DB:-chowdeck}
+      POSTGRES_USER: ${POSTGRES_USER:-chowdeck}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:8888:8888"
+    volumes:
+      - ./notebooks:/home/spark/notebooks
+      - ./src:/home/spark/src:ro
+    depends_on:
+      spark-connect:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://localhost:8888/api/status?token=${JUPYTER_TOKEN}"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ===========================================================================
+  # Data lineage (profile "lineage"): Marquez, the OpenLineage reference server.
+  # Spark sends events automatically (OpenLineage listener in the Spark image);
+  # Airflow and dbt will send to the same API.
+  #   make up-lineage
+  #   UI   http://127.0.0.1:3001
+  #   API  http://127.0.0.1:5000/api/v1/lineage   (OpenLineage endpoint for host-side tools)
+  # ===========================================================================
+  marquez-api:
+    image: marquezproject/marquez:0.51.1
+    container_name: chowdeck-marquez-api
+    profiles: ["lineage"]
+    restart: unless-stopped
+    environment:
+      MARQUEZ_CONFIG: /config/marquez.yml
+      MARQUEZ_DB_PASSWORD: ${MARQUEZ_DB_PASSWORD}
+    volumes:
+      - ./docker/marquez/marquez.yml:/config/marquez.yml:ro
+    ports:
+      - "127.0.0.1:${MARQUEZ_API_PORT:-5000}:5000"
+    depends_on:
+      platform-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://localhost:5001/healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  marquez-web:
+    image: marquezproject/marquez-web:0.51.1
+    container_name: chowdeck-marquez-web
+    profiles: ["lineage"]
+    restart: unless-stopped
+    environment:
+      MARQUEZ_HOST: marquez-api
+      MARQUEZ_PORT: 5000
+      WEB_PORT: 3000
+    ports:
+      - "127.0.0.1:${MARQUEZ_WEB_PORT:-3001}:3000"
+    depends_on:
+      marquez-api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  # ===========================================================================
+  # Metadata / data catalog (profile "metadata"): OpenMetadata.
+  # Heavy (~3 GB with its search engine), so start it when you need it.
+  # Ingestion (Postgres, Iceberg/Polaris, dbt, lineage) runs as `metadata ingest`
+  # jobs from Airflow later, so the bundled Airflow ingestion container is not used.
+  #   make up-metadata
+  #   UI  http://127.0.0.1:8585   login: admin@open-metadata.org / admin (change it)
+  # ===========================================================================
+  openmetadata-search:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.3.0
+    container_name: chowdeck-openmetadata-search
+    profiles: ["metadata"]
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    volumes:
+      - openmetadata_search_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    logging: *default-logging
+    networks:
+      - backend
+
+  openmetadata-migrate:
+    # One-shot: creates/upgrades the OpenMetadata schema in platform-db.
+    image: openmetadata/server:2.1.1
+    container_name: chowdeck-openmetadata-migrate
+    profiles: ["metadata"]
+    restart: "no"
+    command: "./bootstrap/openmetadata-ops.sh migrate"
+    environment: &openmetadata-env
+      DB_DRIVER_CLASS: org.postgresql.Driver
+      DB_SCHEME: postgresql
+      DB_PARAMS: sslmode=disable
+      DB_HOST: platform-db
+      DB_PORT: 5432
+      OM_DATABASE: openmetadata
+      DB_USER: openmetadata
+      DB_USER_PASSWORD: ${OPENMETADATA_DB_PASSWORD}
+      SEARCH_TYPE: elasticsearch
+      ELASTICSEARCH_HOST: openmetadata-search
+      ELASTICSEARCH_PORT: 9200
+      ELASTICSEARCH_SCHEME: http
+      SERVER_HOST_API_URL: http://openmetadata:8585/api
+      PIPELINE_SERVICE_CLIENT_ENABLED: "false"
+      FERNET_KEY: ${OPENMETADATA_FERNET_KEY:?OPENMETADATA_FERNET_KEY must be set}
+      OPENMETADATA_HEAP_OPTS: -Xmx1G -Xms1G
+    depends_on:
+      platform-db:
+        condition: service_healthy
+      openmetadata-search:
+        condition: service_healthy
+    logging: *default-logging
+    networks:
+      - backend
+
+  openmetadata:
+    image: openmetadata/server:2.1.1
+    container_name: chowdeck-openmetadata
+    profiles: ["metadata"]
+    restart: unless-stopped
+    environment: *openmetadata-env
+    ports:
+      - "127.0.0.1:${OPENMETADATA_PORT:-8585}:8585"
+    depends_on:
+      openmetadata-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8586/healthcheck"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    logging: *default-logging
+    networks:
+      - backend
+
 networks:
   backend:
     name: chowdeck_backend
@@ -246,3 +625,12 @@ volumes:
 
   metabase_db_data:
     name: chowdeck_metabase_db_data
+
+  platform_db_data:
+    name: chowdeck_platform_db_data
+
+  spark_events:
+    name: chowdeck_spark_events
+
+  openmetadata_search_data:
+    name: chowdeck_openmetadata_search_data

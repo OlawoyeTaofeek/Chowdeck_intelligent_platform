@@ -1,0 +1,37 @@
+# Marquez (OpenLineage server) configuration.
+# Based on marquez.dev.yml from the image, with the database credentials taken
+# from the environment instead of the hard-coded marquez/marquez.
+server:
+  applicationConnectors:
+    - type: http
+      port: 5000
+      httpCompliance: RFC7230_LEGACY
+  adminConnectors:
+    - type: http
+      port: 5001
+
+db:
+  driverClass: org.postgresql.Driver
+  url: jdbc:postgresql://platform-db:5432/marquez
+  user: marquez
+  password: ${MARQUEZ_DB_PASSWORD}
+
+migrateOnStartup: true
+
+graphql:
+  enabled: true
+
+# Full-text search needs an extra OpenSearch node; lineage graphs work without it.
+search:
+  enabled: false
+
+logging:
+  level: INFO
+  appenders:
+    - type: console
+
+tags:
+  - name: PII
+    description: Personally identifiable information
+  - name: SENSITIVE
+    description: Contains sensitive information

@@ -14,10 +14,13 @@
 PKG     := chowdeck_intelligent_platform
 UV      := uv run
 DC      := docker compose
+# Every optional profile, so down/ps/logs also see Spark, lineage, metadata, tools.
+DC_ALL  := $(DC) --profile spark --profile lineage --profile metadata --profile tools
 PROFILE ?= small
 
 .PHONY: help bootstrap env install \
         up down restart ps logs psql duckdb urls db-reset \
+        up-spark up-lineage up-metadata up-all spark-sql jupyter-token platform-psql \
         migrate migrate-status migrate-plan erd \
         generate generate-next generate-fresh generate-dry \
         lint format test check clean
@@ -38,35 +41,68 @@ install: ## Install Python dependencies (including dev tools) with uv
 
 ##@ Infrastructure (Docker)
 
-up: ## Start Postgres and pgAdmin, wait until healthy
+up: ## Start the core stack (Postgres, pgAdmin, MinIO, Metabase, Polaris), wait until healthy
 	$(DC) up -d --wait
 
-down: ## Stop containers (data is kept)
-	$(DC) down
+up-spark: ## Core + Spark cluster, History Server, Spark Connect, JupyterLab
+	$(DC) --profile spark up -d --wait
+
+up-lineage: ## Core + Marquez lineage (API :5000, UI :3001)
+	$(DC) --profile lineage up -d --wait
+
+up-metadata: ## Core + OpenMetadata (UI :8585) - heavy, ~3 GB
+	$(DC) --profile metadata up -d --wait
+
+up-all: ## Everything: core + spark + lineage + metadata (needs ~12 GB for Docker)
+	$(DC) --profile spark --profile lineage --profile metadata up -d --wait
+
+down: ## Stop all containers, every profile (data is kept)
+	$(DC_ALL) down
 
 restart: down up ## Restart containers
 
-ps: ## Show container status
-	$(DC) ps
+ps: ## Show container status (every profile)
+	$(DC_ALL) ps
 
 logs: ## Follow container logs (make logs SERVICE=postgres)
-	$(DC) logs -f $(SERVICE)
+	$(DC_ALL) logs -f $(SERVICE)
 
 duckdb: ## Open a DuckDB shell on data/warehouse/chowdeck.duckdb, with s3:// pointed at MinIO
 	$(DC) --profile tools run --rm duckdb
 
+spark-sql: ## Spark SQL shell on the cluster (lakehouse catalog = Polaris); needs up-spark
+	$(DC) --profile spark exec spark-connect spark-sql
+
+jupyter-token: ## Print the JupyterLab URL with its token
+	@$(DC) --profile spark exec jupyter sh -c 'echo "http://127.0.0.1:8888/lab?token=$$JUPYTER_TOKEN"'
+
+platform-psql: ## psql on the platform database (Polaris / Marquez / OpenMetadata)
+	$(DC) exec platform-db psql -U platform -d postgres
+
 urls: ## Show the local web UIs
-	@echo "pgAdmin   http://127.0.0.1:5050"
-	@echo "MinIO     http://127.0.0.1:9001   (login: MINIO_ROOT_USER / MINIO_ROOT_PASSWORD from .env)"
-	@echo "Metabase  http://127.0.0.1:3000   (first visit: create the admin account)"
+	@echo "pgAdmin        http://127.0.0.1:5050"
+	@echo "MinIO          http://127.0.0.1:9001    (login: MINIO_ROOT_USER / MINIO_ROOT_PASSWORD from .env)"
+	@echo "Metabase       http://127.0.0.1:3000    (first visit: create the admin account)"
+	@echo "Polaris API    http://127.0.0.1:8181/api/catalog   (catalog: chowdeck)"
+	@echo "--- make up-spark"
+	@echo "Spark master   http://127.0.0.1:8090"
+	@echo "Spark worker   http://127.0.0.1:8091"
+	@echo "Spark driver   http://127.0.0.1:4040    (live jobs of the Spark Connect session)"
+	@echo "Spark history  http://127.0.0.1:18080"
+	@echo "Spark Connect  sc://127.0.0.1:15002"
+	@echo "JupyterLab     http://127.0.0.1:8888    (token: JUPYTER_TOKEN from .env)"
+	@echo "--- make up-lineage"
+	@echo "Marquez        http://127.0.0.1:3001    (API http://127.0.0.1:5000)"
+	@echo "--- make up-metadata"
+	@echo "OpenMetadata   http://127.0.0.1:8585    (admin@open-metadata.org / admin)"
 
 psql: ## Open a psql shell inside the Postgres container
 	$(DC) exec postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
 
-db-reset: ## DESTROY all volumes (Postgres, pgAdmin, MinIO, Metabase) and re-migrate (CONFIRM=yes)
+db-reset: ## DESTROY all volumes (source DB, MinIO, catalog, lineage, metadata, BI) and re-migrate (CONFIRM=yes)
 	@if [ "$(CONFIRM)" != "yes" ]; then \
-		echo "This deletes ALL volumes: Postgres, pgAdmin, MinIO buckets and Metabase. Re-run with CONFIRM=yes"; exit 1; fi
-	$(DC) down -v
+		echo "This deletes ALL volumes: Postgres, pgAdmin, MinIO buckets, Metabase, platform-db (Polaris catalog, Marquez, OpenMetadata) and Spark event logs. Re-run with CONFIRM=yes"; exit 1; fi
+	$(DC_ALL) down -v
 	$(MAKE) up migrate
 
 ##@ Database migrations

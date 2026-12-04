@@ -17,7 +17,9 @@ dependencies = [
     "dbt-duckdb>=1.11.1",
     "pyarrow>=26.0.1",
     "pandas>=3.1.1",
-    "pyspark>=4.3.0",
+    # Pinned to the cluster's Spark (docker/spark): Iceberg 1.12 supports Spark <= 4.1,
+    # and a Spark Connect client should match its server's version.
+    "pyspark[connect]==4.1.4",
     "pyiceberg>=0.12.0",
     "great-expectations[s3]>=1.25.0",
     "minio>=7.2.20",
@@ -37,6 +39,7 @@ build-backend = "uv_build"
 dev = [
     "pytest>=8.0",
     "ruff>=0.9",
+    "ipykernel>=6.29",  # VS Code notebooks (notebooks/) on the project venv
 ]
 
 [tool.setuptools.packages.find]

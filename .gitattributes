@@ -1,0 +1,5 @@
+# Files that run inside Linux containers must keep LF line endings, even when
+# the repo is checked out on Windows with core.autocrlf=true.
+*.sh                text eol=lf
+docker/**           text eol=lf
+docker/certs/*.crt  -text
