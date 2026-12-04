@@ -1,0 +1,3 @@
+[destination.filesystem]
+bucket_url = "s3://raw"
+loader_file_format = "parquet"
