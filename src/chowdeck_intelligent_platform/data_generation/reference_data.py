@@ -24,7 +24,7 @@ represent verified Chowdeck operating locations.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Sequence
@@ -487,11 +487,28 @@ MARKETS: tuple[MarketDefinition, ...] = (
     ),
 )
 
-_MAX_LAUNCH_OFFSET_DAYS = max(
-    city.launch_offset_days
-    for market in MARKETS
-    for city in market.cities
-)
+# Every reference allocation uses this batch id, so a resumed run gets the same IDs.
+REFERENCE_BATCH_ID = "reference"
+
+
+def selected_markets(config: GenerationConfig) -> tuple[MarketDefinition, ...]:
+    """The markets in play for this run: config.countries, in config order,
+    each trimmed to its first ``max_cities_per_country`` cities (launch order)."""
+
+    by_code = {market.country_code: market for market in MARKETS}
+    missing = [code for code in config.countries if code not in by_code]
+    if missing:
+        raise ValueError(f"No market definition for countries {missing}.")
+
+    limit = config.max_cities_per_country
+    markets = []
+    for code in config.countries:
+        market = by_code[code]
+        cities = tuple(sorted(market.cities, key=lambda c: c.launch_offset_days))
+        if limit is not None:
+            cities = cities[:limit]
+        markets.append(replace(market, cities=cities))
+    return tuple(markets)
 
 
 # =============================================================================
@@ -533,6 +550,7 @@ def _validate_market_timezones() -> None:
 def _launch_date(
     config: GenerationConfig,
     offset_days: int,
+    max_offset_days: int,
 ) -> date:
     """Calculate a staggered launch date inside the simulation window.
 
@@ -548,12 +566,9 @@ def _launch_date(
     if span_days <= 0:
         raise ValueError("simulation_end must be later than simulation_start")
 
-    if span_days <= _MAX_LAUNCH_OFFSET_DAYS + LAUNCH_SCHEDULE_BUFFER_DAYS:
+    if max_offset_days and span_days <= max_offset_days + LAUNCH_SCHEDULE_BUFFER_DAYS:
         offset_days = round(
-            offset_days
-            * span_days
-            * LAUNCH_WINDOW_SHARE
-            / _MAX_LAUNCH_OFFSET_DAYS
+            offset_days * span_days * LAUNCH_WINDOW_SHARE / max_offset_days
         )
 
     return min(start + timedelta(days=offset_days), end)
@@ -577,7 +592,7 @@ def generate_countries(config: GenerationConfig) -> list[Country]:
             created_at=now,
             updated_at=now,
         )
-        for market in MARKETS
+        for market in selected_markets(config)
     ]
 
 
@@ -605,20 +620,22 @@ def generate_geography(
 
     city_definitions = [
         (market, city)
-        for market in MARKETS
+        for market in selected_markets(config)
         for city in market.cities
     ]
+    max_offset_days = max(city.launch_offset_days for _, city in city_definitions)
 
     # IDs come from GenerationState; we never assume they start at 1.
     # The generated records are the source of truth for all links.
     city_ids = iter(
-        state.allocate_ids("cities", len(city_definitions))
+        state.allocate_ids("cities", len(city_definitions), REFERENCE_BATCH_ID)
     )
 
     zone_ids = iter(
         state.allocate_ids(
             "delivery_zones",
             sum(len(city.zones) for _, city in city_definitions),
+            REFERENCE_BATCH_ID,
         )
     )
 
@@ -630,11 +647,12 @@ def generate_geography(
                 for _, city in city_definitions
                 for zone in city.zones
             ),
+            REFERENCE_BATCH_ID,
         )
     )
 
     launch_ids = iter(
-        state.allocate_ids("market_launches", len(city_definitions))
+        state.allocate_ids("market_launches", len(city_definitions), REFERENCE_BATCH_ID)
     )
 
     for market, city_definition in city_definitions:
@@ -662,8 +680,9 @@ def generate_geography(
                 launch_date=_launch_date(
                     config,
                     city_definition.launch_offset_days,
+                    max_offset_days,
                 ),
-                launch_status="launched",
+                launch_status="active",
                 launch_notes=(
                     "Synthetic market launch for portfolio simulation."
                 ),
@@ -730,14 +749,15 @@ def generate_tax_configs(
     """Generate one initial VAT configuration per country."""
 
     now = _timestamp(config.simulation_start)
-    ids = state.allocate_ids("tax_configs", len(MARKETS))
+    markets = selected_markets(config)
+    ids = state.allocate_ids("tax_configs", len(markets), REFERENCE_BATCH_ID)
 
     return [
         TaxConfig(
             tax_config_id=tax_id,
             country_code=market.country_code,
             tax_name=market.tax_name,
-            tax_type="percentage",
+            tax_type="vat",
             tax_rate=market.tax_rate,
             currency=market.currency,
             effective_from=now,
@@ -746,7 +766,7 @@ def generate_tax_configs(
             created_at=now,
             updated_at=now,
         )
-        for tax_id, market in zip(ids, MARKETS, strict=True)
+        for tax_id, market in zip(ids, markets, strict=True)
     ]
 
 
@@ -766,7 +786,7 @@ def generate_delivery_fee_configs(
     market_by_country = {m.country_code: m for m in MARKETS}
 
     now = _timestamp(config.simulation_start)
-    ids = state.allocate_ids("delivery_fee_configs", len(zones))
+    ids = state.allocate_ids("delivery_fee_configs", len(zones), REFERENCE_BATCH_ID)
 
     records: list[DeliveryFeeConfig] = []
 
@@ -816,13 +836,14 @@ def generate_restaurant_commission_configs(
 
     definitions = [
         (market, tier, rate)
-        for market in MARKETS
+        for market in selected_markets(config)
         for tier, rate in market.commission_rates
     ]
 
     ids = state.allocate_ids(
         "restaurant_commission_configs",
         len(definitions),
+        REFERENCE_BATCH_ID,
     )
     now = _timestamp(config.simulation_start)
 
@@ -861,7 +882,7 @@ def generate_service_charge_configs(
         ]
     ] = []
 
-    for market in MARKETS:
+    for market in selected_markets(config):
         definitions.append(
             (
                 market,
@@ -881,7 +902,7 @@ def generate_service_charge_configs(
             )
         )
 
-    ids = state.allocate_ids("service_charge_configs", len(definitions))
+    ids = state.allocate_ids("service_charge_configs", len(definitions), REFERENCE_BATCH_ID)
     now = _timestamp(config.simulation_start)
 
     return [
@@ -1021,17 +1042,16 @@ def generate_reference_data(
 ) -> ReferenceData:
     """Generate all reference and market configuration records in memory.
 
-    Persistence is handled separately. Call
-    ``mark_reference_data_complete`` after the records are stored.
+    Only the markets in ``config.countries`` are generated. Persistence is
+    handled separately: call ``mark_reference_data_complete`` after the
+    records are stored.
     """
 
     _validate_market_timezones()
 
-    if state.is_step_completed(REFERENCE_DATA_STEP):
-        raise RuntimeError(
-            "Reference data has already been marked complete for this run. "
-            "Load the previously persisted records instead of regenerating."
-        )
+    # Safe to call again on a resumed run: every allocation uses
+    # REFERENCE_BATCH_ID, so the same IDs (and therefore identical records)
+    # come back. The caller decides whether they still need to be written.
 
     countries = generate_countries(config)
 

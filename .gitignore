@@ -18,6 +18,7 @@ venv/
 
 # Data
 data/raw/
+data/generated/
 data/processed/
 data/checkpoints/
 data/warehouse/*.duckdb

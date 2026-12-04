@@ -20,7 +20,7 @@ project:
 database:
   postgres:
     enabled: true
-    host: ${POSTGRES_HOST:-localhost}
+    host: ${POSTGRES_HOST:-127.0.0.1}
     port: ${POSTGRES_PORT:-5432}
     database: ${POSTGRES_DB:-chowdeck}
     user: ${POSTGRES_USER:-chowdeck}

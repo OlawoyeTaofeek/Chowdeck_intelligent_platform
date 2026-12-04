@@ -18,7 +18,7 @@ PROFILE ?= small
 
 .PHONY: help bootstrap env install \
         up down restart ps logs psql db-reset \
-        migrate migrate-status migrate-plan \
+        migrate migrate-status migrate-plan erd \
         generate \
         lint format test check clean
 
@@ -71,6 +71,9 @@ migrate-status: ## Show applied / pending / changed migrations
 
 migrate-plan: ## Show which migrations would run, without applying
 	$(UV) python -m $(PKG).db.migrations up --dry-run
+
+erd: ## Redraw the source ERD (docs/erd/*.svg, *.png) - needs Graphviz
+	uv run --no-project python scripts/build_erd.py
 
 ##@ Data generation
 

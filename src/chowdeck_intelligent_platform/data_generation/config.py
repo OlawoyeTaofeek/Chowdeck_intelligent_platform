@@ -54,7 +54,9 @@ UTC = timezone.utc
 # from the profile's horizon (batch_count * days_per_batch).
 DEFAULT_END_DATE = date(2026, 11, 30)
 
-SUPPORTED_COUNTRIES = ("NG", "GH", "KE", "UG", "TZ", "RW", "ZA", "EG")
+# Must match the markets defined in reference_data.MARKETS (a country without a
+# market definition has no cities, taxes or fees, so nothing could be generated).
+SUPPORTED_COUNTRIES = ("NG", "GH", "KE", "ZA", "RW", "UG")
 
 # These must stay in sync with the CHECK constraints in sql/postgres/003_constraints.sql,
 # otherwise the generator would produce rows the database rejects.

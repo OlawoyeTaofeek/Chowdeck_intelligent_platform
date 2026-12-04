@@ -58,7 +58,6 @@ CURRENCY_PATTERN = re.compile(r"^[A-Z]{3}$")
 
 ZERO = Decimal("0")
 ONE = Decimal("1")
-HUNDRED = Decimal("100")
 CENT = Decimal("0.01")
 
 # Issues shown in the exception message; the full list stays on `.issues`.
@@ -764,9 +763,9 @@ class DataValidator:
                 if r.tax_type not in TAX_TYPES:
                     self._add(r, "TaxConfig", r.tax_config_id, "tax_type",
                               "Invalid tax type")
-                if not ZERO <= r.tax_rate <= HUNDRED:
+                if not ZERO <= r.tax_rate <= ONE:
                     self._add(r, "TaxConfig", r.tax_config_id, "tax_rate",
-                              "Must be between 0 and 100")
+                              "Must be a fraction between 0 and 1")
                 if not CURRENCY_PATTERN.fullmatch(r.currency):
                     self._add(r, "TaxConfig", r.tax_config_id, "currency",
                               "Must contain three uppercase letters")
@@ -841,10 +840,10 @@ class DataValidator:
                     self._add(r, "RestaurantCommissionConfig",
                               r.restaurant_commission_config_id, "restaurant_tier",
                               "Cannot be blank")
-                if not ZERO <= r.commission_rate <= HUNDRED:
+                if not ZERO <= r.commission_rate <= ONE:
                     self._add(r, "RestaurantCommissionConfig",
                               r.restaurant_commission_config_id, "commission_rate",
-                              "Must be between 0 and 100")
+                              "Must be a fraction between 0 and 1")
                 if not CURRENCY_PATTERN.fullmatch(r.currency):
                     self._add(r, "RestaurantCommissionConfig",
                               r.restaurant_commission_config_id, "currency",
@@ -976,12 +975,12 @@ class DataValidator:
             if r.service_charge_rate is not None and not ZERO <= r.service_charge_rate <= ONE:
                 self._add(r, "Order", r.order_id, "service_charge_rate",
                           "Must be between 0 and 1")
-            if r.tax_rate is not None and not ZERO <= r.tax_rate <= HUNDRED:
+            if r.tax_rate is not None and not ZERO <= r.tax_rate <= ONE:
                 self._add(r, "Order", r.order_id, "tax_rate",
-                          "Must be between 0 and 100")
-            if r.commission_rate is not None and not ZERO <= r.commission_rate <= HUNDRED:
+                          "Must be a fraction between 0 and 1")
+            if r.commission_rate is not None and not ZERO <= r.commission_rate <= ONE:
                 self._add(r, "Order", r.order_id, "commission_rate",
-                          "Must be between 0 and 100")
+                          "Must be a fraction between 0 and 1")
 
             if not self._coordinates_valid(r.delivery_latitude, r.delivery_longitude):
                 self._add(r, "Order", r.order_id, "delivery_coordinates",

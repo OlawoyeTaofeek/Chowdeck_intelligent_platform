@@ -54,7 +54,7 @@ class PoolSettings(BaseSettings):
 class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="POSTGRES_", **_CFG)
 
-    host: str = Field("localhost", min_length=1)
+    host: str = Field("127.0.0.1", min_length=1)  # not "localhost": avoids a 10 s IPv6 fallback on Windows
     port: int = Field(5432, ge=1, le=65535)
     db: str = Field("chowdeck", min_length=1)
     user: str = Field("chowdeck", min_length=1)
