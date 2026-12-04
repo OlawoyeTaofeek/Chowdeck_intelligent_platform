@@ -77,20 +77,20 @@ def generate_customer_addresses(
                 rng, neighborhood.latitude, neighborhood.longitude, settings.max_offset_km
             )
             drafts.append(
-                dict(
-                    customer_id=customer.customer_id,
-                    label=label,
-                    address_line=line,
-                    landmark=landmark(rng) if rng.random() < settings.p_landmark else None,
-                    city_id=customer.city_id,
-                    neighborhood_id=neighborhood.neighborhood_id,
-                    latitude=latitude,
-                    longitude=longitude,
-                    is_default=number == 0,
-                    is_active=True,
-                    created_at=created_at,
-                    updated_at=created_at,
-                )
+                {
+                    "customer_id": customer.customer_id,
+                    "label": label,
+                    "address_line": line,
+                    "landmark": landmark(rng) if rng.random() < settings.p_landmark else None,
+                    "city_id": customer.city_id,
+                    "neighborhood_id": neighborhood.neighborhood_id,
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "is_default": number == 0,
+                    "is_active": True,
+                    "created_at": created_at,
+                    "updated_at": created_at,
+                }
             )
 
     drafts.sort(key=lambda d: (d["created_at"], d["customer_id"]))

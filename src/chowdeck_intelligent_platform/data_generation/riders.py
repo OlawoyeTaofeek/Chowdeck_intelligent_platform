@@ -27,7 +27,11 @@ MIN_LAUNCH_RIDERS = 4
 RIDERS_PER_RESTAURANT = 1.5
 
 VEHICLE_WEIGHTS = (
-    ("motorcycle", 0.76), ("bicycle", 0.09), ("car", 0.09), ("van", 0.02), ("on_foot", 0.04),
+    ("motorcycle", 0.76),
+    ("bicycle", 0.09),
+    ("car", 0.09),
+    ("van", 0.02),
+    ("on_foot", 0.04),
 )
 STATUS_WEIGHTS = (("active", 0.84), ("onboarding", 0.05), ("inactive", 0.08), ("suspended", 0.03))
 # Riders who can be given deliveries (inactive / suspended ones worked before they stopped).
@@ -48,7 +52,9 @@ def _plate(rng: random.Random, country: str) -> str:
     if country == "GH":
         return f"GR-{rng.randint(1000, 9999)}-{rng.randint(10, 26)}"
     if country == "KE":
-        return f"KM{''.join(rng.choices(letters, k=2))} {rng.randint(100, 999)}{rng.choice(letters)}"
+        return (
+            f"KM{''.join(rng.choices(letters, k=2))} {rng.randint(100, 999)}{rng.choice(letters)}"
+        )
     return f"{''.join(rng.choices(letters, k=2))} {rng.randint(10, 99)} {''.join(rng.choices(letters, k=2))}"
 
 
@@ -95,7 +101,9 @@ def generate_riders(config: GenerationConfig, world: World, state: GenerationSta
                 ),
                 date_of_birth=(joined_at - timedelta(days=rng.randint(19 * 365, 48 * 365))).date(),
                 vehicle_type=vehicle,
-                vehicle_number=_plate(rng, country) if vehicle in {"motorcycle", "car", "van"} else None,
+                vehicle_number=_plate(rng, country)
+                if vehicle in {"motorcycle", "car", "van"}
+                else None,
                 city=city.city.city_name,
                 state=city.city.state_region or city.city.city_name,
                 country_code=country,

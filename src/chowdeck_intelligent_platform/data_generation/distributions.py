@@ -26,16 +26,56 @@ CENT = Decimal("0.01")
 # Relative order volume per local hour (0..23): quiet nights, a lunch peak and
 # a bigger dinner peak. Used for order times; signups use a flatter curve.
 ORDER_HOUR_WEIGHTS: tuple[float, ...] = (
-    0.6, 0.3, 0.15, 0.1, 0.1, 0.2,      # 00-05
-    0.6, 1.4, 2.4, 2.6, 2.8, 4.2,       # 06-11
-    6.5, 7.0, 5.2, 3.6, 3.4, 4.6,       # 12-17
-    7.2, 8.4, 8.0, 6.2, 3.8, 1.8,       # 18-23
+    0.6,
+    0.3,
+    0.15,
+    0.1,
+    0.1,
+    0.2,  # 00-05
+    0.6,
+    1.4,
+    2.4,
+    2.6,
+    2.8,
+    4.2,  # 06-11
+    6.5,
+    7.0,
+    5.2,
+    3.6,
+    3.4,
+    4.6,  # 12-17
+    7.2,
+    8.4,
+    8.0,
+    6.2,
+    3.8,
+    1.8,  # 18-23
 )
 SIGNUP_HOUR_WEIGHTS: tuple[float, ...] = (
-    0.4, 0.2, 0.1, 0.1, 0.1, 0.2,
-    0.6, 1.2, 1.8, 2.0, 2.2, 2.6,
-    3.0, 3.0, 2.6, 2.4, 2.4, 2.8,
-    3.4, 3.8, 3.8, 3.2, 2.0, 1.0,
+    0.4,
+    0.2,
+    0.1,
+    0.1,
+    0.1,
+    0.2,
+    0.6,
+    1.2,
+    1.8,
+    2.0,
+    2.2,
+    2.6,
+    3.0,
+    3.0,
+    2.6,
+    2.4,
+    2.4,
+    2.8,
+    3.4,
+    3.8,
+    3.8,
+    3.2,
+    2.0,
+    1.0,
 )
 # Monday=0 .. Sunday=6: weekends order more.
 WEEKDAY_WEIGHTS: tuple[float, ...] = (0.92, 0.90, 0.94, 0.98, 1.15, 1.22, 1.10)
@@ -58,7 +98,7 @@ def weighted_choice(rng: random.Random, pairs: Sequence[tuple[T, float]]) -> T:
     return rng.choices(values, weights=weights, k=1)[0]
 
 
-def money(value: Decimal | float | int) -> Decimal:
+def money(value: Decimal | float) -> Decimal:
     """Round to 2 decimal places, half-up (what the database stores)."""
     return Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
 
@@ -131,9 +171,7 @@ def sample_time_between(
     day_start = start + timedelta(seconds=span * sample_growth_fraction(rng, growth))
     day_start = day_start.replace(hour=0, minute=0, second=0, microsecond=0)
     local_hour = rng.choices(range(24), weights=hour_weights, k=1)[0]
-    moment = day_start + timedelta(
-        hours=local_hour - utc_offset_hours, seconds=rng.randrange(3600)
-    )
+    moment = day_start + timedelta(hours=local_hour - utc_offset_hours, seconds=rng.randrange(3600))
     # Clamp into the window (the first/last day may be partial).
     if moment < start:
         moment = start + timedelta(seconds=rng.randrange(max(1, int(min(span, 3600)))))
@@ -162,7 +200,7 @@ class TimedPool:
     O(log n), which matters when choosing among millions of customers.
     """
 
-    __slots__ = ("_times", "_items", "_cumulative")
+    __slots__ = ("_cumulative", "_items", "_times")
 
     def __init__(self, entries: Sequence[tuple[datetime, float, T]]) -> None:
         ordered = sorted(entries, key=lambda e: e[0])

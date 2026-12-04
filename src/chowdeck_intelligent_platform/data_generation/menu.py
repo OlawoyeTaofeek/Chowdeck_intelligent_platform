@@ -61,22 +61,22 @@ def generate_menu_items(
         for name, category, ngn_price in candidates[: max(1, size)]:
             created_at = restaurant.created_at + timedelta(minutes=rng.randint(5, 90))
             drafts.append(
-                dict(
-                    restaurant_id=restaurant.restaurant_id,
-                    item_name=name,
-                    description=f"{name} prepared fresh to order.",
-                    category=category,
-                    price=round_to_step(
+                {
+                    "restaurant_id": restaurant.restaurant_id,
+                    "item_name": name,
+                    "description": f"{name} prepared fresh to order.",
+                    "category": category,
+                    "price": round_to_step(
                         ngn_price * tier_price * rng.uniform(0.85, 1.2) * scale.factor,
                         scale.step,
                     ),
-                    image_url=None,
-                    preparation_time_minutes=rng.randint(5, 40),
-                    calories=rng.randint(80, 1400) if rng.random() < 0.7 else None,
-                    is_available=rng.random() < 0.94,
-                    created_at=created_at,
-                    updated_at=created_at,
-                )
+                    "image_url": None,
+                    "preparation_time_minutes": rng.randint(5, 40),
+                    "calories": rng.randint(80, 1400) if rng.random() < 0.7 else None,
+                    "is_available": rng.random() < 0.94,
+                    "created_at": created_at,
+                    "updated_at": created_at,
+                }
             )
 
     drafts.sort(key=lambda d: (d["created_at"], d["restaurant_id"]))

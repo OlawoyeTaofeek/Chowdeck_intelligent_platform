@@ -19,6 +19,9 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from .catalog import (
+    FEMALE_FIRST_NAMES,
+    LAST_NAMES,
+    MALE_FIRST_NAMES,
     NAME_PARTS,
     PRICE_SCALES,
     RESTAURANT_NAME_PATTERNS,
@@ -26,7 +29,6 @@ from .catalog import (
     email_slug,
     phone_number,
 )
-from .catalog import LAST_NAMES, MALE_FIRST_NAMES, FEMALE_FIRST_NAMES
 from .config import GenerationConfig
 from .distributions import (
     make_rng,
@@ -49,7 +51,11 @@ BUSINESS_SUFFIXES = ("Ltd", "Limited", "Enterprises", "Foods Ltd", "Hospitality 
 REGISTRATION_PREFIX = {"NG": "RC", "GH": "CS", "KE": "PVT-", "ZA": "K", "RW": "", "UG": "UG"}
 
 # Minimum basket, in NGN, by tier (converted per market).
-MIN_ORDER_NGN = {"standard": (0, 1500, 2000), "premium": (2500, 3000, 5000), "enterprise": (0, 1000)}
+MIN_ORDER_NGN = {
+    "standard": (0, 1500, 2000),
+    "premium": (2500, 3000, 5000),
+    "enterprise": (0, 1000),
+}
 
 
 def supply_schedule(
@@ -122,9 +128,11 @@ def generate_restaurants(
         neighborhood = rng.choice(city.neighborhoods)
         latitude, longitude = scatter(rng, neighborhood.latitude, neighborhood.longitude, 1.2)
         scale = PRICE_SCALES[country]
-        min_order = round_to_step(
-            rng.choice(MIN_ORDER_NGN[tier]) * scale.factor, scale.step
-        ) if rng.random() < 0.6 else Decimal("0.00")
+        min_order = (
+            round_to_step(rng.choice(MIN_ORDER_NGN[tier]) * scale.factor, scale.step)
+            if rng.random() < 0.6
+            else Decimal("0.00")
+        )
         owner = rng.choice(LAST_NAMES[country])
         slug = email_slug(name)[:24] or "restaurant"
 
