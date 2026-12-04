@@ -17,7 +17,7 @@ DC      := docker compose
 PROFILE ?= small
 
 .PHONY: help bootstrap env install \
-        up down restart ps logs psql db-reset \
+        up down restart ps logs psql duckdb urls db-reset \
         migrate migrate-status migrate-plan erd \
         generate generate-next generate-fresh generate-dry \
         lint format test check clean
@@ -52,12 +52,20 @@ ps: ## Show container status
 logs: ## Follow container logs (make logs SERVICE=postgres)
 	$(DC) logs -f $(SERVICE)
 
+duckdb: ## Open a DuckDB shell on data/warehouse/chowdeck.duckdb, with s3:// pointed at MinIO
+	$(DC) --profile tools run --rm duckdb
+
+urls: ## Show the local web UIs
+	@echo "pgAdmin   http://127.0.0.1:5050"
+	@echo "MinIO     http://127.0.0.1:9001   (login: MINIO_ROOT_USER / MINIO_ROOT_PASSWORD from .env)"
+	@echo "Metabase  http://127.0.0.1:3000   (first visit: create the admin account)"
+
 psql: ## Open a psql shell inside the Postgres container
 	$(DC) exec postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
 
-db-reset: ## DESTROY all database data and re-migrate (make db-reset CONFIRM=yes)
+db-reset: ## DESTROY all volumes (Postgres, pgAdmin, MinIO, Metabase) and re-migrate (CONFIRM=yes)
 	@if [ "$(CONFIRM)" != "yes" ]; then \
-		echo "This deletes all Postgres and pgAdmin data. Re-run with CONFIRM=yes"; exit 1; fi
+		echo "This deletes ALL volumes: Postgres, pgAdmin, MinIO buckets and Metabase. Re-run with CONFIRM=yes"; exit 1; fi
 	$(DC) down -v
 	$(MAKE) up migrate
 

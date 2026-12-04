@@ -75,6 +75,161 @@ services:
     networks:
       - backend
 
+  # ---------------------------------------------------------------------------
+  # Object storage (S3-compatible): the lakehouse lives here.
+  #   s3://landing    raw extracts written by dlt
+  #   s3://lakehouse  Iceberg warehouse written by Spark (bronze/silver/gold)
+  # Official MinIO images are no longer published to Docker Hub; pgsty/minio is
+  # a maintained community build of the same open-source MinIO server.
+  # ---------------------------------------------------------------------------
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: chowdeck-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}
+
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"      # S3 API
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"  # web console
+
+    volumes:
+      - minio_data:/data
+
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  # One-shot: creates the buckets and a least-privilege user for the pipelines
+  # (dlt, Spark, DuckDB), so nothing but administration uses the root account.
+  # Safe to re-run: every step is idempotent.
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-11-12T00-00-00Z
+    container_name: chowdeck-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      LAKEHOUSE_ACCESS_KEY: ${MINIO_LAKEHOUSE_ACCESS_KEY:?MINIO_LAKEHOUSE_ACCESS_KEY must be set}
+      LAKEHOUSE_SECRET_KEY: ${MINIO_LAKEHOUSE_SECRET_KEY:?MINIO_LAKEHOUSE_SECRET_KEY must be set}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        for bucket in landing lakehouse; do mc mb --ignore-existing "local/$$bucket"; done
+        mc version enable local/lakehouse
+        mc admin user add local "$$LAKEHOUSE_ACCESS_KEY" "$$LAKEHOUSE_SECRET_KEY"
+        mc admin policy attach local readwrite --user "$$LAKEHOUSE_ACCESS_KEY" || true
+        echo "MinIO ready: buckets landing, lakehouse; pipeline user $$LAKEHOUSE_ACCESS_KEY"
+    logging: *default-logging
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------------------
+  # BI: Metabase, with its own small Postgres for its settings, so BI metadata
+  # never mixes with the source database. In Metabase, connect to the source
+  # as host "postgres", port 5432.
+  # ---------------------------------------------------------------------------
+  metabase-db:
+    image: postgres:17
+    container_name: chowdeck-metabase-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: metabase
+      POSTGRES_USER: metabase
+      POSTGRES_PASSWORD: ${METABASE_DB_PASSWORD:?METABASE_DB_PASSWORD must be set}
+    volumes:
+      - metabase_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U metabase -d metabase"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  metabase:
+    image: metabase/metabase:v0.65.8.2
+    container_name: chowdeck-metabase
+    restart: unless-stopped
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: metabase-db
+      MB_DB_PORT: 5432
+      MB_DB_DBNAME: metabase
+      MB_DB_USER: metabase
+      MB_DB_PASS: ${METABASE_DB_PASSWORD}
+      MB_SITE_NAME: Chowdeck Intelligence Platform
+      MB_ANON_TRACKING_ENABLED: "false"
+      MB_CHECK_FOR_UPDATES: "false"
+      JAVA_TIMEZONE: UTC
+    ports:
+      - "127.0.0.1:${METABASE_PORT:-3000}:3000"
+    depends_on:
+      metabase-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:3000/api/health || wget -qO- http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------------------
+  # DuckDB CLI. DuckDB is embedded (no server), so this is an on-demand tool,
+  # not part of `docker compose up`:
+  #     docker compose run --rm duckdb
+  # Opens data/warehouse/chowdeck.duckdb, with s3:// pointed at MinIO.
+  # ---------------------------------------------------------------------------
+  duckdb:
+    build:
+      context: ./docker            # shared context: picks up docker/certs/
+      dockerfile: duckdb/Dockerfile
+      args:
+        DUCKDB_VERSION: "2.0.1"  # keep equal to the duckdb package in uv.lock
+    image: chowdeck/duckdb:2.0.1
+    container_name: chowdeck-duckdb
+    profiles: ["tools"]
+    stdin_open: true
+    tty: true
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_LAKEHOUSE_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_LAKEHOUSE_SECRET_KEY}
+    volumes:
+      - ./data/warehouse:/data/warehouse
+    depends_on:
+      minio:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend
+
 networks:
   backend:
     name: chowdeck_backend
@@ -85,3 +240,9 @@ volumes:
 
   pgadmin_data:
     name: chowdeck_pgadmin_data
+
+  minio_data:
+    name: chowdeck_minio_data
+
+  metabase_db_data:
+    name: chowdeck_metabase_db_data
