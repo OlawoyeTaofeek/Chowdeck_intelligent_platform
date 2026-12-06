@@ -609,6 +609,53 @@ services:
     networks:
       - backend
 
+  # ===========================================================================
+  # Query engine (profile "trino"): Trino, the SQL layer for BI and ad-hoc work.
+  # Reads the same Iceberg tables as Spark through Polaris, plus live Postgres.
+  # Catalogs = docker/trino/catalog/*.properties (file name = catalog name).
+  #   make up-trino
+  #   make trino                       CLI inside the container
+  #   UI   http://127.0.0.1:8088/ui    (monitoring only: queries, stages, memory; log in with any name)
+  #   SQL  host 127.0.0.1 port 8088 for VS Code / DBeaver;  host trino port 8080 from Metabase
+  # Single node (coordinator also does the work), fine for local development.
+  # Host port 8088 because 8080 is often taken on the host (e.g. Apache/XAMPP).
+  # ===========================================================================
+  trino:
+    image: trinodb/trino:484
+    container_name: chowdeck-trino
+    hostname: trino
+    profiles: ["trino"]
+    restart: unless-stopped
+    mem_limit: 2g                  # the image sizes the JVM heap at 80% of this
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_LAKEHOUSE_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_LAKEHOUSE_SECRET_KEY}
+      POLARIS_CREDENTIAL: ${POLARIS_ROOT_CLIENT_ID}:${POLARIS_ROOT_CLIENT_SECRET}
+      POSTGRES_DB: ${POSTGRES_DB:-chowdeck}
+      POSTGRES_USER: ${POSTGRES_USER:-chowdeck}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${TRINO_PORT:-8088}:8080"
+    volumes:
+      - ./docker/trino/catalog:/etc/trino/catalog:ro
+      - ./docker/trino/event-listener.properties:/etc/trino/event-listener.properties:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      polaris-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/usr/lib/trino/bin/health-check"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - backend
+
 networks:
   backend:
     name: chowdeck_backend

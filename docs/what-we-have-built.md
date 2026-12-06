@@ -7,7 +7,7 @@ The [README](../README.md) describes the full vision (the target). This file onl
 has been **built and run**. Update it at the end of every phase; it doubles as a script outline for
 the YouTube episodes.
 
-> Status date: 2026-12-04
+> Status date: 2026-12-06
 
 ---
 
@@ -22,14 +22,15 @@ the YouTube episodes.
 7. [Processing: Spark](#7-processing-spark)
 8. [Data lineage: OpenLineage + Marquez](#8-data-lineage-openlineage--marquez)
 9. [Metadata catalog: OpenMetadata](#9-metadata-catalog-openmetadata)
-10. [BI and the local warehouse: Metabase and DuckDB](#10-bi-and-the-local-warehouse-metabase-and-duckdb)
-11. [Running it: profiles, commands, URLs](#11-running-it-profiles-commands-urls)
-12. [Notebooks: how to open and run them](#12-notebooks-how-to-open-and-run-them)
-13. [Problems we hit and how we solved them](#13-problems-we-hit-and-how-we-solved-them)
-14. [What is verified and what is not yet](#14-what-is-verified-and-what-is-not-yet)
-15. [What comes next](#15-what-comes-next)
-16. [Glossary](#16-glossary)
-17. [Talking about it (CV, LinkedIn, YouTube)](#17-talking-about-it-cv-linkedin-youtube)
+10. [Query engine: Trino](#10-query-engine-trino)
+11. [BI and the local warehouse: Metabase and DuckDB](#11-bi-and-the-local-warehouse-metabase-and-duckdb)
+12. [Running it: profiles, commands, URLs](#12-running-it-profiles-commands-urls)
+13. [Notebooks: how to open and run them](#13-notebooks-how-to-open-and-run-them)
+14. [Problems we hit and how we solved them](#14-problems-we-hit-and-how-we-solved-them)
+15. [What is verified and what is not yet](#15-what-is-verified-and-what-is-not-yet)
+16. [What comes next](#16-what-comes-next)
+17. [Glossary](#17-glossary)
+18. [Talking about it (CV, LinkedIn, YouTube)](#18-talking-about-it-cv-linkedin-youtube)
 
 ---
 
@@ -50,7 +51,12 @@ flowchart LR
     SPARK <-->|which tables exist,<br/>which snapshot is current| POL[Polaris<br/>Iceberg REST catalog]
     SPARK -->|OpenLineage events| MQ[Marquez<br/>lineage]
     LAKE --> DUCK[DuckDB + dbt<br/>later]
-    DUCK --> MB[Metabase]
+    POL --> TRINO[Trino<br/>SQL query engine]
+    LAKE --> TRINO
+    PG -->|live queries| TRINO
+    TRINO --> MB[Metabase]
+    TRINO -->|OpenLineage events| MQ
+    DUCK --> MB
     OM[OpenMetadata<br/>data catalog] -.->|ingests metadata, later| PG
     OM -.-> POL
 ```
@@ -169,7 +175,7 @@ the template).
   platform service gets its own database and DB user in `platform-db`.
 - **Separate metadata databases:** BI settings (Metabase), catalog state (Polaris), lineage
   (Marquez) and the source data never share a database. Breaking one cannot corrupt another.
-- **Compose profiles:** heavy services only start when asked (see [section 11](#11-running-it-profiles-commands-urls)).
+- **Compose profiles:** heavy services only start when asked (see [section 12](#12-running-it-profiles-commands-urls)).
 
 ---
 
@@ -353,19 +359,106 @@ Until then, connectors can still be explored in the UI.
 
 ---
 
-## 10. BI and the local warehouse: Metabase and DuckDB
+## 10. Query engine: Trino
 
-- **Metabase** (http://127.0.0.1:3000) is ready but has no dashboards yet. It will read the gold
-  layer / dbt marts. Its own settings live in a separate `metabase-db`.
+### What it is
+
+Trino is a distributed **SQL query engine**. It stores nothing itself: it connects to other
+systems through **catalogs** and runs SQL across them, even several in one query. In this platform
+it is the **shared SQL layer**: Metabase, VS Code, DBeaver and (later) the AI agent ask Trino, and
+Trino reads the Iceberg tables and Postgres.
+
+Why we added it: Metabase cannot talk to DuckDB (no built-in driver), but it ships the
+**Starburst** driver, and Starburst is the company behind Trino. DuckDB stays as the local engine for
+dbt. Spark *writes* the lakehouse, Trino *serves* it.
+
+```mermaid
+flowchart LR
+    MB[Metabase] -->|Starburst driver<br/>trino:8080| T[Trino 484]
+    VS[VS Code / DBeaver / CLI] -->|127.0.0.1:8088| T
+    T -->|catalog lakehouse| POL[Polaris] --> LAKE[(MinIO<br/>Iceberg files)]
+    T -->|catalog postgres| PG[(Source Postgres)]
+    T -.->|lineage for writes| MQ[Marquez]
+```
+
+### How it is set up here
+
+- One container, `trino` (image `trinodb/trino:484`), profile `trino`, started with `make up-trino`.
+  It is a **single node**: the coordinator also does the work, which is fine locally. In
+  production you would add worker containers. Memory is capped at 2 GB.
+- **Catalogs are files:** every `docker/trino/catalog/<name>.properties` becomes a catalog called
+  `<name>`:
+  - `lakehouse.properties`: the Iceberg connector pointed at **Polaris** (REST catalog
+    `chowdeck`, OAuth2 with the Polaris credential), reading data files from MinIO with the
+    `lakehouse` user. This is the same catalog Spark uses, so the table names are identical:
+    `lakehouse.sandbox.orders_smoke` in Spark is `lakehouse.sandbox.orders_smoke` in Trino.
+  - `postgres.properties`: the source database, queried live (`postgres.app.orders`).
+- **Secrets are not in the files:** the files say `${ENV:POLARIS_CREDENTIAL}` and so on, and
+  Compose passes the values from `.env`.
+- **Lineage:** `docker/trino/event-listener.properties` turns on Trino's OpenLineage listener, which
+  sends to Marquez. It reports queries that **write** (CREATE TABLE AS, INSERT, MERGE...), not plain
+  SELECTs, because lineage is about how data was produced.
+- **Port:** inside Docker it is `trino:8080`. On the host it is published on **8088**, because 8080 is
+  already taken on this machine (an Apache `httpd`). Change `TRINO_PORT` in `.env` if needed.
+
+### The UI is for monitoring, not for writing SQL
+
+http://127.0.0.1:8088/ui (log in with any username, no password) shows running and finished
+queries, their stages, memory and the cluster. To *write* SQL use one of these:
+
+| Client | How to connect |
+|---|---|
+| CLI | `make trino`, then e.g. `SHOW SCHEMAS;` |
+| VS Code | SQLTools + its Trino driver: host `127.0.0.1`, port `8088`, user any name, catalog `lakehouse`, no SSL |
+| DBeaver | New connection → Trino, same settings |
+| Metabase | Admin → Databases → Add → **Starburst**: host `trino`, port `8080`, catalog `lakehouse`, user e.g. `metabase`, no password |
+
+Metabase uses host `trino`, not `127.0.0.1`, because Metabase runs inside Docker, where
+`127.0.0.1` is Metabase itself.
+
+### Queries to try
+
+```sql
+SHOW CATALOGS;                                   -- lakehouse, postgres, system
+SHOW SCHEMAS FROM lakehouse;                     -- bronze, silver, gold, sandbox ...
+
+SELECT order_status, count(*) FROM lakehouse.sandbox.orders_smoke GROUP BY 1;
+
+-- Iceberg metadata tables (Trino spells them "table$snapshots")
+SELECT snapshot_id, committed_at, operation FROM lakehouse.sandbox."orders_smoke$snapshots";
+SELECT count(*) FROM lakehouse.sandbox.orders_smoke FOR VERSION AS OF <snapshot_id>;
+
+-- Federation: live Postgres joined with the Iceberg copy in one query
+SELECT o.order_status, count(*) AS in_postgres, count(i.order_id) AS in_iceberg
+FROM postgres.app.orders o
+LEFT JOIN lakehouse.sandbox.orders_smoke i ON i.order_id = o.order_id
+GROUP BY 1;
+```
+
+### Rules we keep
+
+- **Spark and dbt write the lakehouse, Trino reads it.** Trino *can* write Iceberg, so this is a
+  convention for now. Later we can enforce it with a read-only Polaris principal for Trino.
+- `DROP TABLE` in Trino always deletes the data files too ("purge"). Polaris blocks that by default,
+  so `polaris-init` turns on `polaris.config.drop-with-purge.enabled` for the `chowdeck` catalog.
+  The same setting lets Spark's `DROP TABLE ... PURGE` work.
+
+---
+
+## 11. BI and the local warehouse: Metabase and DuckDB
+
+- **Metabase** (http://127.0.0.1:3000) is ready but has no dashboards yet. It reads the lakehouse
+  **through Trino** (Starburst driver, see [section 10](#10-query-engine-trino)) and will show the
+  gold layer / dbt marts. Its own settings live in a separate `metabase-db`.
 - **DuckDB** is an embedded analytical database (a library, not a server), so it runs on demand:
   `make duckdb` opens a shell on `data/warehouse/chowdeck.duckdb` that can already query
   `s3://landing` and `s3://lakehouse` in MinIO. This is where dbt will build the marts.
 
 ---
 
-## 11. Running it: profiles, commands, URLs
+## 12. Running it: profiles, commands, URLs
 
-The stack is split into **compose profiles**, because everything at once needs about 12 GB of the
+The stack is split into **compose profiles**, because everything at once needs about 13-14 GB of the
 16 GB Docker has:
 
 | Command | Starts | Approx. RAM |
@@ -374,11 +467,13 @@ The stack is split into **compose profiles**, because everything at once needs a
 | `make up-spark` | Core + Spark cluster, History Server, Spark Connect, JupyterLab | +4-5 GB |
 | `make up-lineage` | Core + Marquez | +0.3 GB |
 | `make up-metadata` | Core + OpenMetadata + Elasticsearch | +3 GB |
-| `make up-all` | Everything | 11-12 GB |
+| `make up-trino` | Core + Trino (SQL on 127.0.0.1:8088) | +2 GB |
+| `make up-all` | Everything | 13-14 GB |
 | `make down` | Stops everything, every profile (data kept) | |
 | `make urls` | Prints every UI address | |
 | `make ps` / `make logs SERVICE=polaris` | Status / logs | |
 | `make spark-sql` | Spark SQL shell on the cluster | |
+| `make trino` | Trino CLI (catalogs `lakehouse`, `postgres`) | |
 | `make jupyter-token` | JupyterLab URL with its token | |
 | `make platform-psql` | psql into the platform DB | |
 
@@ -387,7 +482,7 @@ the catalog episode.
 
 ---
 
-## 12. Notebooks: how to open and run them
+## 13. Notebooks: how to open and run them
 
 Notebooks live in `notebooks/` and are for **exploring and proving things**. The rule: real
 transformation logic goes into the Python package (`src/...`), the notebook imports and calls it,
@@ -428,7 +523,7 @@ URL with the token.
 
 ---
 
-## 13. Problems we hit and how we solved them
+## 14. Problems we hit and how we solved them
 
 Real problems, real fixes. This is good material for videos, because it is what the job actually
 looks like.
@@ -442,11 +537,14 @@ looks like.
 | Marquez image has the DB password hard-coded in its config | The bundled `marquez.dev.yml` is for demos | Mount our own `docker/marquez/marquez.yml` reading the password from the environment |
 | Shell scripts break when the repo is cloned on Windows | Git converts line endings to CRLF; bash in Linux fails on `\r` | `.gitattributes` forces LF for `*.sh` and `docker/**` |
 | `docker compose down` left Spark/Marquez running | Services in profiles are ignored unless the profile is named | `make down/ps/logs` pass every profile |
+| Trino could not use host port 8080 | An Apache `httpd` on Windows already listens on 8080 | Publish Trino on `127.0.0.1:8088` (`TRINO_PORT`); inside Docker it stays `trino:8080` |
+| Trino `DROP TABLE` failed with `Forbidden: Unable to purge entity` | Trino always drops with purge; Polaris disables purge by default | `polaris-init` sets `polaris.config.drop-with-purge.enabled=true` on the catalog (idempotent update) |
+| Trino warned that `fs.native-s3.enabled` is replaced | Renamed in recent Trino releases | Use `fs.s3.enabled=true` |
 | Generator: reviews about 50% of orders, deliveries over 13 km, baskets too big | First-draft probabilities | Tuned rates, 10 km delivery radius, smaller basket weights; re-validated |
 
 ---
 
-## 14. What is verified and what is not yet
+## 15. What is verified and what is not yet
 
 Verified working (2026-12-04):
 - Postgres with all migrations, data weeks 1-4, generator tests passing.
@@ -466,13 +564,23 @@ Verified working (2026-12-04):
   `postgres://postgres:5432`), output `iceberg/sandbox/orders_smoke`.
 - The History Server lists the `chowdeck-spark-connect` application.
 
+- Trino 484 (2026-12-06):
+  - catalogs `lakehouse` (Iceberg through Polaris) and `postgres` both work;
+  - read the Spark-written `lakehouse.sandbox.orders_smoke` (delivered 2,599, cancelled 307,
+    refunded 48), its `$snapshots` table and `FOR VERSION AS OF`;
+  - a federated join of live `postgres.app.orders` with the Iceberg table: all 2,954 orders match;
+  - a test `CREATE TABLE AS` showed up in Marquez with input `postgres.app.orders` and output
+    `lakehouse.sandbox.trino_lineage_check`; the table was then dropped (purged);
+  - the Metabase container reaches `trino:8080`, and its Starburst driver is bundled.
+
 Not yet verified:
+- Adding the Trino connection inside Metabase (needs your Metabase admin login, done in the UI).
 - Running the notebook from VS Code on the host venv. The same code is proven in JupyterLab, and
   this only needs `uv sync` to finish installing `pyspark[connect]==4.1.4` and `ipykernel`.
 
 ---
 
-## 15. What comes next
+## 16. What comes next
 
 1. **Ingestion with dlt:** Postgres `app.*` → `s3://landing` as Parquet, incremental on
    `updated_at` with a lookback window (for the late-arriving orders), as the `lakehouse` user.
@@ -481,14 +589,14 @@ Not yet verified:
 3. **dbt on DuckDB** (reading Iceberg through Polaris) for marts and ML features.
 4. **Airflow:** one DAG: `generate-next` → dlt → Spark (`spark-submit`) → dbt → OpenMetadata
    ingestion, all emitting OpenLineage.
-5. **Metabase dashboards**, then the **AI analytics agent** (questions → SQL → chart +
+5. **Metabase dashboards** (through Trino), then the **AI analytics agent** (questions → SQL → chart +
    explanation).
 6. **Cloud:** S3 + Glue/Athena/Redshift, and Snowflake (Open Catalog = Polaris, Snowpipe,
    Snowpipe Streaming via Kafka).
 
 ---
 
-## 16. Glossary
+## 17. Glossary
 
 | Term | Meaning |
 |---|---|
@@ -505,17 +613,19 @@ Not yet verified:
 | **OpenLineage** | Open standard for job-run lineage events |
 | **Idempotent** | Running something twice gives the same result as running it once |
 | **Late-arriving data** | Rows that change after the time window they belong to was already processed |
+| **Query engine** | Runs SQL over data it does not store (Trino); compare a database, which stores and queries |
+| **Federated query** | One SQL query that reads from several systems, e.g. Postgres and Iceberg |
 | **Compose profile** | A named group of services that only start when that profile is requested |
 
 ---
 
-## 17. Talking about it (CV, LinkedIn, YouTube)
+## 18. Talking about it (CV, LinkedIn, YouTube)
 
 **One-line summary:**
 > Built an end-to-end lakehouse platform for a simulated food-delivery business: a deterministic,
 > incremental data generator feeding PostgreSQL; Spark 4.1 writing Apache Iceberg tables to
 > S3-compatible storage through an Apache Polaris REST catalog; automatic data lineage with
-> OpenLineage/Marquez; and a metadata catalog with OpenMetadata. All reproducible with one command.
+> OpenLineage/Marquez; Trino as the SQL layer for BI; and a metadata catalog with OpenMetadata. All reproducible with one command.
 
 **CV bullet ideas** (add numbers as they grow):
 - Designed a deterministic, idempotent and resumable synthetic data generator (19-table
@@ -523,6 +633,8 @@ Not yet verified:
   production food-delivery system.
 - Built a containerised lakehouse (MinIO, Apache Iceberg, Apache Polaris REST catalog,
   Spark 4.1 cluster with Spark Connect) with a medallion layout and least-privilege access.
+- Added Trino as a federated SQL layer over the same Iceberg REST catalog, so Spark writes and
+  Trino serves BI (Metabase) and ad-hoc queries on one copy of the data.
 - Implemented automatic column/job-level lineage with OpenLineage and Marquez, and data discovery
   with OpenMetadata.
 
@@ -532,5 +644,6 @@ Not yet verified:
 3. Iceberg explained: table format vs catalog, and why Polaris.
 4. Spark in Docker: master, worker, Spark Connect, and reading the Spark UI.
 5. Lineage for free: OpenLineage + Marquez.
+6. Trino: one SQL engine over Iceberg and Postgres, and connecting Metabase.
 6. The debugging episode: antivirus certificates, missing images, Polaris schemas
-   ([section 13](#13-problems-we-hit-and-how-we-solved-them)).
+   ([section 14](#14-problems-we-hit-and-how-we-solved-them)).

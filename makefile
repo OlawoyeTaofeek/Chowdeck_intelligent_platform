@@ -15,12 +15,12 @@ PKG     := chowdeck_intelligent_platform
 UV      := uv run
 DC      := docker compose
 # Every optional profile, so down/ps/logs also see Spark, lineage, metadata, tools.
-DC_ALL  := $(DC) --profile spark --profile lineage --profile metadata --profile tools
+DC_ALL  := $(DC) --profile spark --profile lineage --profile metadata --profile trino --profile tools
 PROFILE ?= small
 
 .PHONY: help bootstrap env install \
         up down restart ps logs psql duckdb urls db-reset \
-        up-spark up-lineage up-metadata up-all spark-sql jupyter-token platform-psql \
+        up-spark up-lineage up-metadata up-trino up-all spark-sql trino jupyter-token platform-psql \
         migrate migrate-status migrate-plan erd \
         generate generate-next generate-fresh generate-dry \
         lint format test check clean
@@ -53,8 +53,11 @@ up-lineage: ## Core + Marquez lineage (API :5000, UI :3001)
 up-metadata: ## Core + OpenMetadata (UI :8585) - heavy, ~3 GB
 	$(DC) --profile metadata up -d --wait
 
-up-all: ## Everything: core + spark + lineage + metadata (needs ~12 GB for Docker)
-	$(DC) --profile spark --profile lineage --profile metadata up -d --wait
+up-trino: ## Core + Trino query engine (SQL :8088, catalogs lakehouse + postgres)
+	$(DC) --profile trino up -d --wait
+
+up-all: ## Everything: core + spark + lineage + metadata + trino (needs ~14 GB for Docker)
+	$(DC) --profile spark --profile lineage --profile metadata --profile trino up -d --wait
 
 down: ## Stop all containers, every profile (data is kept)
 	$(DC_ALL) down
@@ -76,6 +79,9 @@ spark-sql: ## Spark SQL shell on the cluster (lakehouse catalog = Polaris); need
 jupyter-token: ## Print the JupyterLab URL with its token
 	@$(DC) --profile spark exec jupyter sh -c 'echo "http://127.0.0.1:8888/lab?token=$$JUPYTER_TOKEN"'
 
+trino: ## Trino CLI (catalogs: lakehouse, postgres); needs up-trino
+	$(DC) --profile trino exec trino trino --catalog lakehouse
+
 platform-psql: ## psql on the platform database (Polaris / Marquez / OpenMetadata)
 	$(DC) exec platform-db psql -U platform -d postgres
 
@@ -95,6 +101,8 @@ urls: ## Show the local web UIs
 	@echo "Marquez        http://127.0.0.1:3001    (API http://127.0.0.1:5000)"
 	@echo "--- make up-metadata"
 	@echo "OpenMetadata   http://127.0.0.1:8585    (admin@open-metadata.org / admin)"
+	@echo "--- make up-trino"
+	@echo "Trino UI       http://127.0.0.1:8088/ui (any username; SQL clients: 127.0.0.1:8088, Metabase: trino:8080)"
 
 psql: ## Open a psql shell inside the Postgres container
 	$(DC) exec postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'

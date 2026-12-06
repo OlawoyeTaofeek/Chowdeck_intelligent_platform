@@ -2,7 +2,7 @@
 # One-shot Polaris setup, run by the polaris-init service after Polaris is healthy.
 # Idempotent: every step checks or tolerates "already exists".
 #
-#   catalog   chowdeck  ->  s3://lakehouse/iceberg  (MinIO)
+#   catalog   chowdeck  ->  s3://lakehouse/iceberg  (MinIO), DROP ... PURGE allowed
 #   grants    catalog_admin gets CATALOG_MANAGE_CONTENT (create/write tables)
 #   namespaces bronze, silver, gold
 set -eu
@@ -11,6 +11,9 @@ POLARIS=http://polaris:8181
 CATALOG=chowdeck
 BASE_LOCATION=s3://lakehouse/iceberg
 REALM=POLARIS
+# Catalog properties. drop-with-purge: let engines delete a dropped table's files
+# (Trino's DROP TABLE always purges; Spark's DROP ... PURGE). Off by default in Polaris.
+PROPERTIES='{"default-base-location": "'"$BASE_LOCATION"'", "polaris.config.drop-with-purge.enabled": "true"}'
 
 echo "polaris-init: getting a token for ${POLARIS_ROOT_CLIENT_ID}"
 TOKEN=$(curl -sS --fail-with-body "$POLARIS/api/catalog/v1/oauth/tokens" \
@@ -30,6 +33,13 @@ api() {  # api METHOD PATH [JSON] -> prints the HTTP status, body goes to /tmp/b
 status=$(api GET "/api/management/v1/catalogs/$CATALOG")
 if [ "$status" = 200 ]; then
     echo "polaris-init: catalog $CATALOG already exists"
+    if ! grep -q '"polaris.config.drop-with-purge.enabled" *: *"true"' /tmp/body; then
+        version=$(sed -n 's/.*"entityVersion" *: *\([0-9]*\).*/\1/p' /tmp/body)
+        echo "polaris-init: updating catalog $CATALOG properties (version $version)"
+        status=$(api PUT "/api/management/v1/catalogs/$CATALOG" \
+            '{"currentEntityVersion": '"$version"', "properties": '"$PROPERTIES"'}')
+        [ "$status" = 200 ] || { echo "polaris-init: update failed ($status)"; cat /tmp/body; exit 1; }
+    fi
 else
     echo "polaris-init: creating catalog $CATALOG at $BASE_LOCATION"
     status=$(api POST /api/management/v1/catalogs '{
@@ -37,7 +47,7 @@ else
         "name": "'"$CATALOG"'",
         "type": "INTERNAL",
         "readOnly": false,
-        "properties": {"default-base-location": "'"$BASE_LOCATION"'"},
+        "properties": '"$PROPERTIES"',
         "storageConfigInfo": {
           "storageType": "S3",
           "allowedLocations": ["'"$BASE_LOCATION"'"],
