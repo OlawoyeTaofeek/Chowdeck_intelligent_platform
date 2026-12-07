@@ -1,4 +1,6 @@
 -- Active: 1796587745618@@127.0.0.1@3306@lakehouse
+
+-- Practice Trino SQL queries against the lakehouse catalog and postgres catalog.
 SHOW CATALOGS;
 SHOW SCHEMAS FROM lakehouse;
 
@@ -235,3 +237,125 @@ FROM (
    FROM r)
 WHERE rk <= 2
 ORDER BY country_code, rk;
+
+SELECT approx_percentile(date_diff('minute', ordered_at, completed_at), 0.5) AS p50_min,
+       approx_percentile(date_diff('minute', ordered_at, completed_at), 0.9) AS p90_min,
+       approx_distinct(customer_id) AS customers
+FROM postgres.app.orders
+WHERE order_status = 'delivered';
+-- p50 = 41 min, p90 = 61 min, 124 customers
+
+/*
+SELECT transform(ARRAY[1, 2, 3], x -> x * 10);              -- [10, 20, 30]
+SELECT filter(ARRAY[5, 50, 500], x -> x > 10);              -- [50, 500]
+SELECT order_id, item
+FROM (VALUES (1, ARRAY['jollof', 'suya'])) AS t(order_id, items)
+CROSS JOIN UNNEST(items) AS u(item);                        -- one row per array element
+*/
+
+SHOW CATALOGS;  SHOW SCHEMAS FROM lakehouse;  SHOW TABLES FROM lakehouse.sales;
+SHOW CREATE TABLE lakehouse.sales.orders;        -- the DDL, including partitioning
+DESCRIBE postgres.app.orders;
+SHOW FUNCTIONS LIKE 'date%';                     -- find functions
+
+-- what's running and who is running it
+SELECT query_id, "user", state, substr(query, 1, 60) AS query
+FROM system.runtime.queries
+ORDER BY created DESC LIMIT 10;
+
+-- session settings, for this connection only
+SHOW SESSION;
+SET SESSION join_distribution_type = 'BROADCAST';
+
+SELECT * FROM system.runtime.nodes;  -- all Trino nodes in the cluster
+
+SELECT * FROM system.runtime.tasks;  -- all tasks for all queries
+
+SELECT * FROM system.runtime.threads;  -- all threads for all tasks
+
+SELECT * FROM system.runtime.memory_pool;  -- memory usage for all threads
+
+SELECT * FROM system.runtime.memory_pool WHERE pool = 'reserved';  -- memory usage for all threads
+
+SELECT * FROM system.runtime.memory_pool WHERE pool = 'general';  -- memory usage for all threads
+
+SELECT * FROM system.runtime.memory_pool WHERE pool = 'revocable';  -- memory usage for all threads
+
+
+-- Revenue and average order value by country_code and currency for delivered orders. (Check: NG, 2,599 orders, avg ≈ 13,337.90)
+SELECT country_code, currency, count(*) AS orders,
+       sum(total_amount) AS revenue,
+       -- AVG(date_diff('minute', ordered_at, completed_at)) AS avg_delivery_time_min,
+       -- Add average order value calculation
+         AVG(total_amount) AS avg_order_value
+FROM postgres.app.orders
+WHERE order_status = 'delivered'
+GROUP BY 1, 2
+ORDER BY revenue DESC;
+
+-- Cancellation rate by order_channel, as a percentage. Remember the integer division trap.
+SELECT order_channel,
+       COUNT(*) AS orders,
+       SUM(
+           CASE
+              WHEN order_status = 'cancelled' THEN 1
+              ELSE 0
+           END 
+       ) AS cancelled_orders,
+       ROUND(
+           SUM(
+               CASE
+                  WHEN order_status = 'cancelled' THEN 1
+                  ELSE 0
+               END 
+           ) * 100.0 / COUNT(*), 2
+       ) AS cancellation_rate_percentage
+FROM postgres.app.orders
+GROUP BY order_channel;
+
+-- Orders per day of week: day_of_week(created_at) or format_datetime(created_at, 'EEEE').
+SELECT day_of_week(created_at) AS day_of_week, 
+       count(*) AS orders
+FROM postgres.app.orders
+GROUP BY 1
+ORDER BY 1;
+
+SELECT
+    format_datetime(created_at, 'EEEE') AS day_name,
+    day_of_week(created_at)             AS day_num,
+    count(*)                            AS orders
+FROM postgres.app.orders
+GROUP BY 1, 2
+ORDER BY day_num;
+
+SELECT *
+FROM postgres.app.orders
+WHERE created_at >= TIMESTAMP '2026-09-01 00:00:00 UTC'
+  AND created_at < TIMESTAMP '2026-10-01 00:00:00 UTC';
+
+SELECT *
+FROM postgres.app.restaurants;
+
+SELECT *
+FROM postgres.app.riders;
+
+SELECT *
+FROM postgres.app.deliveries as d
+JOIN postgres.app.riders as r 
+    ON d.rider_id = r.rider_id
+WHERE d.delivered_at IS NOT NULL;
+
+-- Average delivery distance per rider, using postgres.app.deliveries, top 5 riders with rank().
+SELECT r.rider_id, r.first_name || ' ' || r.last_name AS rider_name, 
+       avg(d.distance_km) AS avg_distance_km,
+       rank() OVER (ORDER BY avg(d.distance_km) DESC) AS rk
+FROM postgres.app.deliveries as d
+JOIN postgres.app.riders as r 
+    ON d.rider_id = r.rider_id
+WHERE d.delivered_at IS NOT NULL
+GROUP BY 1, 2
+ORDER BY rk;
+
+-- Top 3 items per restaurant by quantity, from order_items joined to orders and restaurants.
+-- Run EXPLAIN ANALYZE on exercise 1 and find where the filter happened.
+-- Create lakehouse.sandbox.daily_revenue with CTAS from exercise 1 by day, look at its $files and $snapshots, then DROP it.
