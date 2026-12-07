@@ -282,7 +282,7 @@ SELECT * FROM system.runtime.memory_pool WHERE pool = 'general';  -- memory usag
 SELECT * FROM system.runtime.memory_pool WHERE pool = 'revocable';  -- memory usage for all threads
 
 
--- Revenue and average order value by country_code and currency for delivered orders. (Check: NG, 2,599 orders, avg ≈ 13,337.90)
+-- 1. Revenue and average order value by country_code and currency for delivered orders. (Check: NG, 2,599 orders, avg ≈ 13,337.90)
 SELECT country_code, currency, count(*) AS orders,
        sum(total_amount) AS revenue,
        -- AVG(date_diff('minute', ordered_at, completed_at)) AS avg_delivery_time_min,
@@ -293,7 +293,7 @@ WHERE order_status = 'delivered'
 GROUP BY 1, 2
 ORDER BY revenue DESC;
 
--- Cancellation rate by order_channel, as a percentage. Remember the integer division trap.
+-- 2. Cancellation rate by order_channel, as a percentage. Remember the integer division trap.
 SELECT order_channel,
        COUNT(*) AS orders,
        SUM(
@@ -311,9 +311,17 @@ SELECT order_channel,
            ) * 100.0 / COUNT(*), 2
        ) AS cancellation_rate_percentage
 FROM postgres.app.orders
-GROUP BY order_channel;
+GROUP BY order_channel
+ORDER BY cancellation_rate_percentage DESC;
 
--- Orders per day of week: day_of_week(created_at) or format_datetime(created_at, 'EEEE').
+-- OR
+SELECT order_channel,
+       round(100 * CAST(count_if(order_status = 'cancelled') AS double) / count(*), 2) AS cancel_rate_pct
+FROM postgres.app.orders
+GROUP BY order_channel
+ORDER BY cancel_rate_pct DESC;
+
+-- 3. Orders per day of week: day_of_week(created_at) or format_datetime(created_at, 'EEEE').
 SELECT day_of_week(created_at) AS day_of_week, 
        count(*) AS orders
 FROM postgres.app.orders
@@ -327,6 +335,13 @@ SELECT
 FROM postgres.app.orders
 GROUP BY 1, 2
 ORDER BY day_num;
+
+SELECT day_of_week(created_at AT TIME ZONE 'Africa/Lagos')              AS dow,
+       format_datetime(created_at AT TIME ZONE 'Africa/Lagos', 'EEEE')  AS day_name,
+       count(*)                                                       AS orders
+FROM postgres.app.orders
+GROUP BY 1, 2
+ORDER BY 1;
 
 SELECT *
 FROM postgres.app.orders
@@ -345,7 +360,7 @@ JOIN postgres.app.riders as r
     ON d.rider_id = r.rider_id
 WHERE d.delivered_at IS NOT NULL;
 
--- Average delivery distance per rider, using postgres.app.deliveries, top 5 riders with rank().
+-- 4. Average delivery distance per rider, using postgres.app.deliveries, top 5 riders with rank().
 SELECT r.rider_id, r.first_name || ' ' || r.last_name AS rider_name, 
        avg(d.distance_km) AS avg_distance_km,
        rank() OVER (ORDER BY avg(d.distance_km) DESC) AS rk
@@ -356,6 +371,142 @@ WHERE d.delivered_at IS NOT NULL
 GROUP BY 1, 2
 ORDER BY rk;
 
--- Top 3 items per restaurant by quantity, from order_items joined to orders and restaurants.
--- Run EXPLAIN ANALYZE on exercise 1 and find where the filter happened.
+WITH per_rider AS (
+    SELECT r.rider_id,
+           r.first_name || ' ' || r.last_name AS rider,
+           r.vehicle_type,
+           count(*)                     AS deliveries,
+           round(avg(d.distance_km), 2) AS avg_km
+    FROM postgres.app.deliveries d
+    JOIN postgres.app.riders r ON r.rider_id = d.rider_id
+    WHERE d.delivery_status = 'delivered'
+    GROUP BY 1, 2, 3
+    HAVING count(*) >= 20            -- ignore riders with too few deliveries
+)
+SELECT *
+FROM (SELECT *, rank() OVER (ORDER BY avg_km DESC) AS rk FROM per_rider)
+WHERE rk <= 5
+ORDER BY rk;
+
+-- 5. Top 3 items per restaurant by quantity, from order_items joined to orders and restaurants.
+WITH item_totals AS (
+    SELECT
+        r.restaurant_id,
+        r.restaurant_name,
+        oi.item_name,
+        sum(oi.quantity) AS total_quantity
+    FROM postgres.app.order_items AS oi
+    JOIN postgres.app.orders AS o
+        ON oi.order_id = o.order_id
+    JOIN postgres.app.restaurants AS r
+        ON o.restaurant_id = r.restaurant_id
+    WHERE o.order_status = 'delivered'
+    GROUP BY r.restaurant_id, r.restaurant_name, oi.item_name
+),
+ranked AS (
+    SELECT *,
+           rank() OVER (
+               PARTITION BY restaurant_id
+               ORDER BY total_quantity DESC
+           ) AS rk
+    FROM item_totals
+)
+SELECT restaurant_id, restaurant_name, item_name, total_quantity, rk
+FROM ranked
+WHERE rk <= 3
+ORDER BY restaurant_id, rk;
+
+WITH item_qty AS (
+    SELECT r.restaurant_name, oi.item_name, sum(oi.quantity) AS qty
+    FROM postgres.app.order_items oi
+    JOIN postgres.app.orders o      ON o.order_id = oi.order_id
+    JOIN postgres.app.restaurants r ON r.restaurant_id = o.restaurant_id
+    WHERE o.order_status = 'delivered'
+    GROUP BY 1, 2
+)
+SELECT restaurant_name, item_name, qty, rn
+FROM (SELECT *,
+             row_number() OVER (PARTITION BY restaurant_name ORDER BY qty DESC, item_name) AS rn
+      FROM item_qty)
+WHERE rn <= 3
+ORDER BY restaurant_name, rn;
+
+-- OR
+
+SELECT *
+FROM (
+    SELECT r.restaurant_id,
+           r.restaurant_name,
+           oi.item_name,
+           sum(oi.quantity) AS total_quantity,
+           rank() OVER (
+               PARTITION BY r.restaurant_id
+               ORDER BY sum(oi.quantity) DESC
+           ) AS rk
+    FROM postgres.app.order_items AS oi
+    JOIN postgres.app.orders AS o
+        ON oi.order_id = o.order_id
+    JOIN postgres.app.restaurants AS r
+        ON o.restaurant_id = r.restaurant_id
+    GROUP BY r.restaurant_id, r.restaurant_name, oi.item_name
+) AS t
+WHERE rk <= 3
+ORDER BY restaurant_id, rk;
+
+
+-- 6. Run EXPLAIN ANALYZE on exercise 1 and find where the filter happened.
+EXPLAIN ANALYZE
+SELECT *
+FROM (
+    SELECT country_code, currency, count(*) AS orders,
+           sum(total_amount) AS revenue,
+           AVG(total_amount) AS avg_order_value
+    FROM postgres.app.orders
+    WHERE order_status = 'delivered'
+    GROUP BY 1, 2
+) AS subquery;
+
+EXPLAIN ANALYZE
+SELECT country_code, currency, count(*), round(sum(total_amount), 2), round(avg(total_amount), 2)
+FROM postgres.app.orders
+WHERE order_status = 'delivered'
+GROUP BY 1, 2;
+
 -- Create lakehouse.sandbox.daily_revenue with CTAS from exercise 1 by day, look at its $files and $snapshots, then DROP it.
+CREATE TABLE lakehouse.sandbox.daily_revenue AS
+SELECT date(created_at) AS order_day, country_code, currency,
+         count(*) AS orders,
+         sum(total_amount) AS revenue,
+         AVG(total_amount) AS avg_order_value
+FROM postgres.app.orders
+WHERE order_status = 'delivered'
+GROUP BY 1, 2, 3
+ORDER BY 1, 2, 3;
+
+CREATE TABLE lakehouse.sandbox.daily_revenue_claude_demo
+WITH (partitioning = ARRAY['month(order_day)'])
+AS
+SELECT CAST(created_at AT TIME ZONE 'Africa/Lagos' AS date) AS order_day,
+       country_code,
+       currency,
+       count(*)                    AS orders,
+       sum(total_amount)           AS revenue,
+       round(avg(total_amount), 2) AS avg_order_value
+FROM postgres.app.orders
+WHERE order_status = 'delivered'
+GROUP BY 1, 2, 3;
+-- CREATE TABLE: 21 rows
+
+-- Now inspect the files and snapshots of the daily_revenue table
+SELECT file_path, record_count, file_size_in_bytes
+FROM lakehouse.sandbox."daily_revenue$files";
+
+SELECT committed_at, operation,
+       element_at(summary, 'added-records')   AS added_rows,
+       coalesce(CAST(element_at(summary, 'deleted-records') AS bigint), 0) AS deleted_rows,
+       element_at(summary, 'total-records')   AS total_rows,
+       element_at(summary, 'total-data-files') AS total_files
+FROM lakehouse.sandbox."daily_revenue$snapshots"
+ORDER BY committed_at;
+
+DROP TABLE lakehouse.sandbox.daily_revenue;//

@@ -43,3 +43,5 @@ Thumbs.db
 
 # Machine-specific CA certificates (antivirus / proxy), see docker/certs/README.md
 docker/certs/*.crt
+
+.dlt/secrets.toml
