@@ -104,3 +104,9 @@ Replay without touching production. If bronze logic has a bug, you rebuild bronz
 The extract never breaks on table rules. If Postgres adds or changes a column, dlt still lands the file, and the schema decision happens in Spark, where you control it. A direct-to-Iceberg extract can fail at 2 a.m. because of a schema conflict.
 The tooling is mature. Spark + Iceberg + a REST catalog is the most battle-tested combination. dlt's Iceberg support is younger, and fitting it into Polaris is more configuration with less to show for it.
 The industry pattern. "Raw files in a landing zone, then table formats from bronze onward" is the classic raw-zone + medallion architecture, and it's easy to explain in an interview.
+
+
+Interview Answer:
+Landing is an immutable raw zone in plain Parquet, so extraction is simple and replayable. Iceberg starts at bronze, where Spark merges and deduplicates into tables registered in the Polaris catalog. Every engine (Spark, Trino, Snowflake) reads those tables by name, from one copy.
+
+Interview phrasing: "PII is classified at ingestion as metadata, and enforced downstream." In your data that means: customers.email, customers.phone, and possibly customer_addresses and orders.delivery_address / latitude / longitude.
