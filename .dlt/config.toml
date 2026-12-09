@@ -1,3 +1,29 @@
+# dlt configuration (safe to commit). Secrets go in .dlt/secrets.toml (git-ignored) or env vars.
+# Explicit arguments in the Python code win over these values.
+
 [destination.filesystem]
-bucket_url = "s3://raw"
+bucket_url = "s3://landing"
 loader_file_format = "parquet"
+
+# The pyarrow backend does NOT add _dlt_load_id by default; bronze needs it to know each row's batch.
+[normalize.parquet_normalizer]
+add_dlt_load_id = true
+
+[sources.sql_database]
+schema = "app"
+backend = "pyarrow"
+reflection_level = "full_with_precision"   # keeps numeric(12,2) exact
+include_views = false
+
+[sources.sql_database.orders]
+chunk_size = 50000
+
+[sources.sql_database.order_items]
+chunk_size = 50000
+
+[sources.sql_database.orders.incremental]
+cursor_path = "updated_at"
+initial_value = 2024-01-01T00:00:00Z   # no quotes: a TOML datetime. In quotes it is a string and Postgres rejects it.
+primary_key = "order_id"
+range_start = "closed"
+row_order = "asc"
