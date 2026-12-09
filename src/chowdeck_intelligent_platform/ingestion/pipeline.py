@@ -36,7 +36,9 @@ DATASET_NAME = "app"  # the folder under the bucket: s3://landing/app/...
 LAG_SECONDS = 2 * 60 * 60  # lookback window. TODO: decide, and write down why
 INITIAL_VALUE = None  # TODO: the first cursor value (a timezone-aware datetime), or None for everything
 
-log = logging.getLogger(__name__)
+# A fixed name, not __name__: under `python -m` __name__ is "__main__", which is outside our
+# package logger, so the messages would miss configure_logging()'s handler.
+log = logging.getLogger("chowdeck_intelligent_platform.ingestion.pipeline")
 
 
 def build_resource(table: SourceTable):
