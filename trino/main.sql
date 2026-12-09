@@ -509,4 +509,4 @@ SELECT committed_at, operation,
 FROM lakehouse.sandbox."daily_revenue$snapshots"
 ORDER BY committed_at;
 
-DROP TABLE lakehouse.sandbox.daily_revenue;//
+DROP TABLE lakehouse.sandbox.daily_revenue;
