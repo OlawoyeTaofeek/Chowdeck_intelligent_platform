@@ -11,7 +11,8 @@ Design (the reasons are in README.md next to this file):
 Run:
     python -m chowdeck_intelligent_platform.ingestion.pipeline                  # all tables
     python -m chowdeck_intelligent_platform.ingestion.pipeline --tables orders  # some tables
-    python -m chowdeck_intelligent_platform.ingestion.pipeline --full-refresh   # reset state
+    python -m chowdeck_intelligent_platform.ingestion.pipeline --tables orders --full-refresh
+        # source was rebuilt: delete these tables' landing files + watermarks, reload fully
 
 Config and secrets are NOT in this file. dlt reads them from .dlt/config.toml,
 .dlt/secrets.toml, or environment variables (e.g. SOURCES__SQL_DATABASE__CREDENTIALS).
@@ -24,6 +25,7 @@ import logging
 import sys
 
 import dlt
+from dlt.common.pipeline import LoadInfo
 from dlt.sources.sql_database import sql_table
 from dlt.common.pendulum import pendulum
 
@@ -40,59 +42,139 @@ log = logging.getLogger(__name__)
 def build_resource(table: SourceTable):
     """One incremental, append-only dlt resource for one source table.
 
-    TODO:
-      1. sql_table(...) with:
-           table, schema=SOURCE_SCHEMA, backend="pyarrow",
-           reflection_level="full_with_precision", chunk_size=...,
-           incremental=dlt.sources.incremental(<cursor>, initial_value=..., lag=...)
-         No credentials argument: dlt finds them in secrets.toml.
-      2. .apply_hints(primary_key=..., write_disposition="append")
-      3. return the resource
-    Question to answer for yourself: what does `lag` do to the number of rows per run?
+    One incremental, append-only dlt resource for one source table.
+
+    Reads rows whose cursor is newer than the saved watermark minus LAG_SECONDS. The lag
+    re-reads a window each run, so some rows land twice; that is intended and bronze
+    deduplicates them with MERGE. Per-table settings (PII labels, a stricter schema
+    contract) come from the SourceTable card.
     """
-    raise NotImplementedError
+    table_resource = sql_table(
+        table=table.name,
+        schema=SOURCE_SCHEMA,
+        backend='pyarrow',
+        chunk_size=50_000, 
+        reflection_level="full_with_precision",
+        incremental=dlt.sources.incremental(
+            cursor_path=table.cursor,
+            initial_value=INITIAL_VALUE,
+            lag=LAG_SECONDS,
+            primary_key=table.primary_key,
+            row_order="asc"
+        )
+    )
+
+    table_resource.apply_hints(
+        primary_key=table.primary_key,
+        write_disposition="append",
+        # the cursor must never be null (a null row could never be picked up), plus the card's hints
+        columns={table.cursor: {"nullable": False}, **table.column_hints},
+    )
+
+    if table.schema_contract is not None:
+        table_resource.apply_hints(schema_contract=table.schema_contract)
+
+    return table_resource
 
 
-@dlt.source(name="chowdeck_app")
+@dlt.source(
+    name="chowdeck_app",
+    section="sql_database",
+    schema_contract={"tables": "evolve", "columns": "evolve", "data_type": "freeze"},
+)
 def chowdeck_source(table_names: list[str] | None = None):
-    """A dlt source with one resource per selected table.
+    """A dlt source with one resource per selected table."""
 
-    TODO: get_tables(table_names), then yield build_resource(t) for each one.
-    """
-    raise NotImplementedError
+    tables = get_tables(table_names)
+    for table in tables:
+        yield build_resource(table)
 
 
-def run(table_names: list[str] | None = None, full_refresh: bool = False):
+def run(table_names: list[str] | None = None, full_refresh: bool = False) -> LoadInfo:
     """Run the extract once and return dlt's LoadInfo.
 
-    TODO:
-      1. pipeline = dlt.pipeline(pipeline_name=..., destination="filesystem", dataset_name=...)
-      2. info = pipeline.run(chowdeck_source(table_names), loader_file_format="parquet",
-                             refresh="drop_sources" if full_refresh else None)
-      3. info.raise_on_failed_jobs()  -> never report success when a file failed to load
-      4. log the row count per table
-         (hint: pipeline.last_trace.last_normalize_info.row_counts)
-      5. return info
+    full_refresh=True is for when the source was rebuilt (e.g. `make generate-fresh`): for the
+    selected tables only, it deletes their landing files and watermarks, then reloads everything.
+    It uses refresh="drop_resources" on purpose: "drop_sources" would also wipe the landing
+    files of every table NOT selected. Bronze must be rebuilt after a full refresh.
     """
-    raise NotImplementedError
+    get_tables(table_names)  # fail fast on a typo, before the pipeline or any connection is set up
+
+    pipeline = dlt.pipeline(
+        pipeline_name=PIPELINE_NAME,
+        destination="filesystem",
+        dataset_name=DATASET_NAME,
+    )
+    log.info(
+        "Extracting %s to %s/%s%s",
+        ", ".join(table_names) if table_names else "all tables",
+        pipeline.destination.destination_name,
+        DATASET_NAME,
+        " (FULL REFRESH)" if full_refresh else "",
+    )
+
+    info = pipeline.run(
+        chowdeck_source(table_names),
+        loader_file_format="parquet",
+        refresh="drop_resources" if full_refresh else None,
+    )
+    info.raise_on_failed_jobs()  # never report success when a file failed to load
+
+    row_counts = pipeline.last_trace.last_normalize_info.row_counts
+    for table, rows in sorted(row_counts.items()):
+        if not table.startswith("_dlt"):  # skip dlt's own bookkeeping tables
+            log.info("  %-32s %8d rows", table, rows)
+    log.info("Load %s finished", ", ".join(info.loads_ids) or "(nothing new)")
+    return info
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """TODO: --tables (zero or more names, default: all) and --full-refresh (a flag)."""
-    raise NotImplementedError
+    parser = argparse.ArgumentParser(
+        prog="python -m chowdeck_intelligent_platform.ingestion.pipeline",
+        description="Extract the Chowdeck source tables from Postgres into s3://landing (dlt).",
+    )
+    parser.add_argument(
+        "--tables",
+        nargs="+",
+        metavar="TABLE",
+        help="only these tables (default: all tables in tables.py)",
+    )
+    parser.add_argument(
+        "--full-refresh",
+        action="store_true",
+        help="delete the selected tables' landing files and watermarks, then reload them fully",
+    )
+    return parser.parse_args(argv)
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """Send this project's logs to stderr through its own handler.
+
+    Not logging.basicConfig(): creating a dlt pipeline imports Airflow (installed in this venv),
+    and Airflow's logging setup redirects the ROOT handler into memory, which silently
+    swallowed every log line, errors included. A handler on our package logger is not touched.
+    """
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+    package_logger = logging.getLogger("chowdeck_intelligent_platform")
+    package_logger.handlers[:] = [handler]
+    package_logger.setLevel(level)
+    package_logger.propagate = False
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns the process exit code: 0 ok, 1 failed.
 
-    TODO:
-      - logging.basicConfig(level=logging.INFO, format=...)  (time, level, logger name, message)
-      - args = parse_args(argv)
-      - run(...) inside try/except: log the exception with log.exception(...) and return 1
-      - return 0
     Airflow and `make ingest` decide success from this exit code.
     """
-    raise NotImplementedError
+    configure_logging()
+    args = parse_args(argv)
+    try:
+        run(table_names=args.tables, full_refresh=args.full_refresh)
+    except Exception:
+        log.exception("Ingestion failed")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
