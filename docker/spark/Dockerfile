@@ -7,7 +7,9 @@
 # Added on top of the official image:
 #   - Iceberg Spark runtime + AWS bundle  (Iceberg tables via the Polaris REST catalog)
 #   - hadoop-aws + S3 transfer manager    (s3a:// reads of raw files in MinIO, e.g. dlt output)
-#     The AWS SDK itself comes from iceberg-aws-bundle, so the 600 MB SDK bundle is not needed.
+#     + the AWS SDK's apache-client: hadoop-aws builds its S3 client on the SDK's Apache (v4)
+#     HTTP client, and iceberg-aws-bundle 1.12 only ships the newer apache5 one. The rest of
+#     the AWS SDK comes from iceberg-aws-bundle, so the 600 MB SDK bundle is not needed.
 #   - OpenLineage Spark listener          (lineage events to Marquez)
 #   - PostgreSQL JDBC driver              (reading the source database)
 #   - JupyterLab + Spark Connect client libraries
@@ -38,6 +40,7 @@ RUN cd /opt/spark/jars \
     && curl -fsSLO "${MAVEN}/org/apache/iceberg/iceberg-aws-bundle/${ICEBERG_VERSION}/iceberg-aws-bundle-${ICEBERG_VERSION}.jar" \
     && curl -fsSLO "${MAVEN}/org/apache/hadoop/hadoop-aws/${HADOOP_VERSION}/hadoop-aws-${HADOOP_VERSION}.jar" \
     && curl -fsSLO "${MAVEN}/software/amazon/awssdk/s3-transfer-manager/${AWS_SDK_VERSION}/s3-transfer-manager-${AWS_SDK_VERSION}.jar" \
+    && curl -fsSLO "${MAVEN}/software/amazon/awssdk/apache-client/${AWS_SDK_VERSION}/apache-client-${AWS_SDK_VERSION}.jar" \
     && curl -fsSLO "${MAVEN}/io/openlineage/openlineage-spark_2.13/${OPENLINEAGE_VERSION}/openlineage-spark_2.13-${OPENLINEAGE_VERSION}.jar" \
     && curl -fsSLO "${MAVEN}/org/postgresql/postgresql/${POSTGRES_JDBC_VERSION}/postgresql-${POSTGRES_JDBC_VERSION}.jar" \
     && chown spark:spark /opt/spark/jars/*.jar
