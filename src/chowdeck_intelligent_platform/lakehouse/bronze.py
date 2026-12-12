@@ -127,20 +127,43 @@ def completed_load_ids(spark: SparkSession) -> list[str]:
 
 def processed_load_ids(spark: SparkSession, table: SourceTable) -> set[str]:
     """load_ids already merged into this bronze table (from LOG_TABLE)."""
-    raise NotImplementedError
+    if not spark.catalog.tableExists(LOG_TABLE):
+        return set()
+
+    df = (
+        spark.table(LOG_TABLE)
+        .filter(F.col("table_name") == table.name)
+        .select("load_id")
+    )
+    return {row.load_id for row in df.collect()}
 
 
-def read_batch(spark: SparkSession, table: SourceTable, load_ids: list[str]) -> DataFrame:
-    """The landing rows of these load_ids for one table.
+def read_batch(spark: SparkSession, table: SourceTable, load_ids: list[str]) -> DataFrame | None:
+    """The landing rows of these load_ids for one table, or None if none of them has files for it.
 
-    TODO: build one path per load_id:  f"{LANDING}/{table.name}/{load_id}.*.parquet"
-          and pass the list to spark.read.parquet(...).
-    Why paths and not "read the whole folder, then filter _dlt_load_id"?
-      -> Spark would list and open EVERY file ever landed; this gets slower every night.
-    Edge case: a load_id with no files for THIS table (a run that loaded other tables only).
-      spark.read.parquet fails on a path that matches nothing. How will you skip those?
+    Reads only the files of these loads, not the whole folder: landing files are named
+    <load_id>.<file_id>.parquet, so one brace pattern selects them:
+        s3a://landing/app/orders/{1796856876.4671268,1796856897.9750338}.*.parquet
+    A load without files for this table (e.g. a `--tables orders` run, seen from `countries`)
+    is skipped by the pattern. Only if NO load has files does Spark raise PATH_NOT_FOUND,
+    which means "nothing new for this table" and returns None.
+
+    mergeSchema: files from before and after a new source column are combined, so the new
+    column is not lost (older rows get null).
     """
-    raise NotImplementedError
+    if not load_ids:
+        return None
+
+    path = f"{LANDING}/{table.name}/{{{','.join(load_ids)}}}.*.parquet"
+    try:
+        df = spark.read.option("mergeSchema", "true").parquet(path)
+        df.columns  # Spark Connect is lazy: force the path check HERE, inside the try
+    except AnalysisException as exc:
+        if "PATH_NOT_FOUND" not in str(exc):
+            raise  # a real problem (corrupt file, schema conflict): never hide it
+        log.info("%s: no landing files in %d new load(s)", table.name, len(load_ids))
+        return None
+    return df
 
 
 def dedupe(df: DataFrame, table: SourceTable) -> DataFrame:
@@ -151,7 +174,7 @@ def dedupe(df: DataFrame, table: SourceTable) -> DataFrame:
     Why: Iceberg MERGE fails if two source rows match the same target row, and the lookback
          (lag) in the extract makes exactly that happen (e.g. order 2814 lands three times).
     """
-    raise NotImplementedError
+    
 
 
 def add_metadata(df: DataFrame) -> DataFrame:
