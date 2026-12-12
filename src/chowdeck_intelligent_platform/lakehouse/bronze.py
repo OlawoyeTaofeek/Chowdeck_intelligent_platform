@@ -42,6 +42,8 @@ import sys
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.errors import AnalysisException
+from pyspark.sql import Window
+import pyspark.sql.functions as F
 
 from chowdeck_intelligent_platform.ingestion.tables import SourceTable, get_tables
 
@@ -174,6 +176,16 @@ def dedupe(df: DataFrame, table: SourceTable) -> DataFrame:
     Why: Iceberg MERGE fails if two source rows match the same target row, and the lookback
          (lag) in the extract makes exactly that happen (e.g. order 2814 lands three times).
     """
+    w = Window.partitionBy(f"{table.primary_key}").orderBy(
+        F.col(f"{table.cursor}").desc(),
+        F.col("_dlt_load_id").cast("double").desc()
+    )
+    deduped_df = (
+        df.withColumn("_rn", F.row_number().over(w))
+          .filter(F.col("_rn") == 1)
+          .drop("_rn")
+    )
+    return deduped_df
     
 
 
