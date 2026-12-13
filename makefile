@@ -23,6 +23,7 @@ PROFILE ?= small
         up-spark up-lineage up-metadata up-trino up-all spark-sql trino jupyter-token platform-psql \
         migrate migrate-status migrate-plan erd \
         generate generate-next generate-fresh generate-dry \
+        ingest bronze \
         lint format test check clean
 
 ##@ Setup
@@ -142,6 +143,14 @@ generate-fresh: ## Empty the app tables and regenerate from scratch (PROFILE=...
 
 generate-dry: ## Generate and validate in memory only; the database is not touched
 	$(GEN) --dry-run
+
+##@ Pipelines
+
+ingest: ## Extract Postgres -> s3://landing with dlt (TABLES="orders customers", FULL_REFRESH=1)
+	$(UV) python -m $(PKG).ingestion.pipeline $(if $(TABLES),--tables $(TABLES)) $(if $(FULL_REFRESH),--full-refresh)
+
+bronze: ## Merge new landing loads into the Iceberg bronze tables (TABLES="..."); needs up-spark
+	$(UV) python -m $(PKG).lakehouse.bronze $(if $(TABLES),--tables $(TABLES))
 
 ##@ Quality
 

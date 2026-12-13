@@ -39,13 +39,14 @@ import logging
 import os
 import sys
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql import functions as F
 from pyspark.errors import AnalysisException
-from pyspark.sql import Window
-import pyspark.sql.functions as F
+from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql.functions.partitioning import months
+from pyspark.sql.types import DataType, DecimalType
 
 from chowdeck_intelligent_platform.ingestion.tables import SourceTable, get_tables
+from chowdeck_intelligent_platform.utils.logging import configure_logging
 
 SPARK_REMOTE = os.getenv("SPARK_REMOTE", "sc://127.0.0.1:15002")
 LANDING = "s3a://landing/app"
@@ -53,9 +54,8 @@ CATALOG = "lakehouse"
 NAMESPACE = "bronze"
 LOG_TABLE = f"{CATALOG}.{NAMESPACE}._ingestion_log"
 
-# Big, growing tables get monthly partitions; small tables are not partitioned (small-files problem).
-# TODO: decide where this belongs. Here as a dict, or as a field on SourceTable in tables.py
-#       (one source of truth). Pick the partition column per table (e.g. created_at).
+# Big, growing tables get monthly partitions on an immutable column; small tables are not
+# partitioned (small-files problem). See docs/decisions/004.
 PARTITIONED_TABLES: dict[str, str] = {
     "orders": "created_at",
     "order_items": "created_at",
@@ -68,11 +68,7 @@ log = logging.getLogger("chowdeck_intelligent_platform.lakehouse.bronze")
 
 
 def get_spark() -> SparkSession:
-    """Connect to the Spark Connect server.
-
-    TODO: SparkSession.builder.remote(SPARK_REMOTE)... and an app name that shows in the Spark UI
-          and in Marquez lineage (e.g. "chowdeck-bronze").
-    """
+    """Connect to the Spark Connect server (the app name is fixed by the server)."""
     return SparkSession.builder.remote(SPARK_REMOTE).getOrCreate()
 
 
@@ -98,6 +94,13 @@ def ensure_log_table(spark: SparkSession) -> None:
             finished_at TIMESTAMP COMMENT 'When the merge finished (UTC)'
         )
         USING iceberg
+        TBLPROPERTIES (
+            'format-version'                    = '2',
+            'write.format.default'              = 'parquet',
+            'write.parquet.compression-codec'   = 'zstd',
+            'write.metadata.delete-after-commit.enabled' = 'true',
+            'write.metadata.previous-versions-max'       = '20'
+        )
         COMMENT 'Which dlt load_ids were merged into which bronze table'
         """
     )
@@ -126,6 +129,7 @@ def completed_load_ids(spark: SparkSession) -> list[str]:
         log.info("No completed dlt loads yet (%s/_dlt_loads/ does not exist)", LANDING)
         return []
     return [row.load_id for row in rows]
+
 
 def processed_load_ids(spark: SparkSession, table: SourceTable) -> set[str]:
     """load_ids already merged into this bronze table (from LOG_TABLE)."""
@@ -159,7 +163,7 @@ def read_batch(spark: SparkSession, table: SourceTable, load_ids: list[str]) -> 
     path = f"{LANDING}/{table.name}/{{{','.join(load_ids)}}}.*.parquet"
     try:
         df = spark.read.option("mergeSchema", "true").parquet(path)
-        df.columns  # Spark Connect is lazy: force the path check HERE, inside the try
+        _ = df.columns  # Spark Connect is lazy: force the path check HERE, inside the try
     except AnalysisException as exc:
         if "PATH_NOT_FOUND" not in str(exc):
             raise  # a real problem (corrupt file, schema conflict): never hide it
@@ -169,127 +173,256 @@ def read_batch(spark: SparkSession, table: SourceTable, load_ids: list[str]) -> 
 
 
 def dedupe(df: DataFrame, table: SourceTable) -> DataFrame:
-    """One row per primary key: the newest version.
+    """Keep one row per primary key: the newest version.
 
-    TODO: row_number() over a Window partitioned by the primary key,
-          ordered by the cursor DESC, then _dlt_load_id DESC (tie-breaker); keep row 1.
-    Why: Iceberg MERGE fails if two source rows match the same target row, and the lookback
-         (lag) in the extract makes exactly that happen (e.g. order 2814 lands three times).
+    Iceberg MERGE fails if two source rows match the same target row, and the
+    extract's lookback (lag) re-delivers recent rows across loads. Newest means
+    highest cursor; ties go to the latest load, so the result is deterministic.
+    _dlt_load_id is compared as a string: same order as numeric while every id
+    has 10 digits before the dot, and no float rounding.
     """
-    w = Window.partitionBy(f"{table.primary_key}").orderBy(
-        F.col(f"{table.cursor}").desc(),
-        F.col("_dlt_load_id").cast("double").desc()
+    w = Window.partitionBy(table.primary_key).orderBy(
+        F.col(table.cursor).desc(),
+        F.col("_dlt_load_id").desc(),
     )
-    deduped_df = (
+    return (
         df.withColumn("_rn", F.row_number().over(w))
           .filter(F.col("_rn") == 1)
           .drop("_rn")
     )
-    return deduped_df
-    
 
 
 def add_metadata(df: DataFrame) -> DataFrame:
-    """Bronze metadata columns.
+    """Add lineage and freshness columns; drop dlt internals.
 
-    TODO:
-      - _source_load_id  = _dlt_load_id   (which landing batch this version came from)
-      - _ingested_at     = current_timestamp()
-      - drop the dlt columns (_dlt_load_id, _dlt_id if present)
+    _source_load_id: the dlt load this row version came from (renamed _dlt_load_id).
+    _ingested_at:    when bronze wrote the row (UTC, one value per batch).
+    Run after dedupe(), which needs _dlt_load_id.
     """
-    raise NotImplementedError
+    return (
+        df.withColumnRenamed("_dlt_load_id", "_source_load_id")
+          .withColumn("_ingested_at", F.current_timestamp())
+          .drop("_dlt_id")
+    )
 
 
 def ensure_table(spark: SparkSession, table: SourceTable, df: DataFrame) -> bool:
-    """Create the bronze table from the batch's schema if it does not exist. Returns True if created.
+    """Create the bronze table empty if missing; returns True if created.
 
-    TODO:
-      - spark.catalog.tableExists(...) to check
-      - create it EMPTY from df's schema (df.limit(0)), so the MERGE below does all the writing
-        and the first run follows exactly the same path as every later run
-      - partition by months(<column>) if the table is in PARTITIONED_TABLES
-      - table properties: 'format-version'='2'; for partitioned (fact) tables also
-        'write.merge.mode'='merge-on-read' (and update/delete modes). Look up why.
-    Hint: df.limit(0).writeTo(name).using("iceberg").partitionedBy(F.months(...)).tableProperty(...).create()
+    Empty, so merge() does all the writing and the first run takes the same path as
+    every later run. Fact tables: monthly partitions + merge-on-read (cheap nightly MERGE).
     """
-    raise NotImplementedError
+    name = bronze_table(table)
+    if spark.catalog.tableExists(name):
+        return False
+
+    writer = (
+        df.limit(0).writeTo(name).using("iceberg")
+        .tableProperty("format-version", "2")
+        .tableProperty("write.format.default", "parquet")
+    )
+
+    partition_col = PARTITIONED_TABLES.get(table.name)
+    if partition_col:
+        writer = (
+            writer.partitionedBy(months(partition_col))
+                  .tableProperty("write.merge.mode", "merge-on-read")
+                  .tableProperty("write.update.mode", "merge-on-read")
+                  .tableProperty("write.delete.mode", "merge-on-read")
+        )
+
+    writer.create()
+    log.info("%s: created %s", table.name, name)
+    return True
 
 
 def add_new_columns(spark: SparkSession, table: SourceTable, df: DataFrame) -> list[str]:
-    """Schema evolution: add columns that are in the batch but not yet in the table. Returns them.
+    """Add batch columns the table lacks; returns their names.
 
-    TODO:
-      - compare df.columns with spark.table(name).columns
-      - ALTER TABLE ... ADD COLUMNS (col type, ...) for the missing ones (log each one)
-    Your generator adds customers.city_id / neighborhood_id at batch 20 and
-    orders.tax_rate / commission_rate at batch 60, so this WILL run one day.
-    Question: what should happen if a column's TYPE changed? (dlt's contract freezes that upstream.)
+    Metadata-only in Iceberg: no data files are rewritten and old rows read NULL.
+    A changed type on an existing column is a contract break, so it raises instead
+    of altering anything. Safe widenings (e.g. int into bigint) are allowed.
     """
-    raise NotImplementedError
+    name = bronze_table(table)
+    existing = {f.name.lower(): f.dataType for f in spark.table(name).schema.fields}
+
+    conflicts = [
+        f"{f.name}: table {existing[f.name.lower()].simpleString()}, batch {f.dataType.simpleString()}"
+        for f in df.schema.fields
+        if f.name.lower() in existing and not _fits(f.dataType, existing[f.name.lower()])
+    ]
+    if conflicts:
+        raise ValueError(f"{name}: column type changed: " + "; ".join(conflicts))
+
+    missing = [(f.name, f.dataType.simpleString()) for f in df.schema.fields
+               if f.name.lower() not in existing]
+    if not missing:
+        return []
+
+    cols = ", ".join(f"`{col}` {dtype}" for col, dtype in missing)
+    spark.sql(f"ALTER TABLE {name} ADD COLUMNS ({cols})")
+    for col, dtype in missing:
+        log.info("%s: added column %s %s", table.name, col, dtype)
+    return [col for col, _ in missing]
+
+
+# Batch types a wider table column takes without loss (Iceberg has no 8/16-bit ints).
+_SAFE_WIDENINGS = {
+    ("tinyint", "int"), ("smallint", "int"), ("tinyint", "bigint"),
+    ("smallint", "bigint"), ("int", "bigint"), ("float", "double"),
+}
+
+
+def _fits(batch: DataType, target: DataType) -> bool:
+    """True if a batch column of type `batch` can be written to a `target` column."""
+    if batch == target:
+        return True
+    if isinstance(batch, DecimalType) and isinstance(target, DecimalType):
+        return batch.scale == target.scale and batch.precision <= target.precision
+    return (batch.simpleString(), target.simpleString()) in _SAFE_WIDENINGS
 
 
 def merge(spark: SparkSession, table: SourceTable, df: DataFrame) -> None:
-    """Upsert the batch into the bronze table.
+    """Upsert the batch into the bronze table, in one atomic Iceberg commit.
 
-    TODO:
-      - register df as a temp view
-      - MERGE INTO <bronze> t USING <view> s ON t.<pk> = s.<pk>
-          WHEN MATCHED AND s.<cursor> >= t.<cursor> THEN UPDATE SET *
-          WHEN NOT MATCHED THEN INSERT *
-    Why `>=`: replaying old landing files must never overwrite a newer version.
-    Why `>=` and not `>`: a re-run of the same batch (crash before the log write) stays harmless.
+    A matched row is updated only if the batch version is the same or newer
+    (s.cursor >= t.cursor): replayed or out-of-order loads never move a row back in time,
+    and `>=` lets a later load win a tie, as dedupe() decided.
+    Column lists come from the batch, not `*`: a table column the batch lacks is kept on
+    update and NULL on insert, instead of failing the MERGE.
     """
-    raise NotImplementedError
+    name = bronze_table(table)
+    view = f"bronze_batch_{table.name}"
+    cols = [f"`{c}`" for c in df.columns]
+    pk, cursor = f"`{table.primary_key}`", f"`{table.cursor}`"
+
+    sql = f"""
+        MERGE INTO {name} t
+        USING {view} s
+        ON t.{pk} = s.{pk}
+        WHEN MATCHED AND s.{cursor} >= t.{cursor} THEN
+            UPDATE SET {", ".join(f"t.{c} = s.{c}" for c in cols)}
+        WHEN NOT MATCHED THEN
+            INSERT ({", ".join(cols)}) VALUES ({", ".join(f"s.{c}" for c in cols)})
+    """
+    df.createOrReplaceTempView(view)
+    try:
+        spark.sql(sql)
+    finally:
+        spark.catalog.dropTempView(view)
 
 
-def log_load(spark: SparkSession, table: SourceTable, load_ids: list[str], rows: int) -> None:
+LOG_SCHEMA = "table_name STRING, load_id STRING, row_count BIGINT"
+
+
+def log_load(
+    spark: SparkSession, table: SourceTable, load_ids: list[str], rows_per_load: dict[str, int]
+) -> None:
     """Record the processed load_ids for this table in LOG_TABLE. Called LAST, after the MERGE.
 
-    Why last: if the job dies between MERGE and this write, the re-run merges the same batch again,
-    which is harmless (see merge). The other order would silently lose a batch.
+    One row per load, also for loads that brought 0 rows for this table, so they are not
+    looked at again. row_count = rows from that load that won the dedupe and were merged.
+    Why last: if the job dies between MERGE and this write, the re-run merges the same batch
+    again, which is harmless (see merge). The other order would silently lose a batch.
     """
-    raise NotImplementedError
+    rows = [(table.name, load_id, rows_per_load.get(load_id, 0)) for load_id in load_ids]
+    (
+        spark.createDataFrame(rows, LOG_SCHEMA)
+        .withColumn("finished_at", F.current_timestamp())
+        .writeTo(LOG_TABLE)
+        .append()
+    )
 
 
 def process_table(spark: SparkSession, table: SourceTable, completed: list[str]) -> int:
-    """Steps 1-8 for one table. Returns the number of rows merged (0 = nothing new).
+    """Steps 1-8 for one table. Returns the number of rows merged (0 = nothing new)."""
+    done = processed_load_ids(spark, table)
+    new = [load_id for load_id in completed if load_id not in done]  # keeps oldest-first order
+    if not new:
+        log.info("%s: up to date", table.name)
+        return 0
 
-    TODO:
-      - new = completed load_ids not in processed_load_ids(...)   (keep the order)
-      - nothing new -> log it and return 0
-      - read -> dedupe -> add metadata -> ensure table -> add new columns -> merge -> log
-      - log rows read vs rows after dedupe (the difference = duplicates removed)
-    """
-    raise NotImplementedError
+    raw = read_batch(spark, table, new)
+    if raw is None:  # none of the new loads has files for this table
+        log_load(spark, table, new, {})
+        return 0
+
+    batch = add_metadata(dedupe(raw, table))
+    rows_read = raw.count()
+    rows_per_load = {r["_source_load_id"]: r["count"] for r in batch.groupBy("_source_load_id").count().collect()}
+    rows = sum(rows_per_load.values())
+
+    ensure_table(spark, table, batch)
+    add_new_columns(spark, table, batch)
+    merge(spark, table, batch)
+    log_load(spark, table, new, rows_per_load)
+
+    log.info(
+        "%s: %d new load(s), %d rows read, %d duplicates removed, %d merged",
+        table.name, len(new), rows_read, rows_read - rows, rows,
+    )
+    return rows
 
 
 def run(table_names: list[str] | None = None) -> dict[str, int]:
     """Process the selected tables. Returns rows merged per table.
 
-    TODO:
-      - get_tables(table_names) FIRST (a typo fails before Spark is touched)
-      - spark = get_spark(); ensure_log_table(spark); completed = completed_load_ids(spark) (once)
-      - process_table for each table
-      - stop the session at the end, also when something failed (try/finally)
-    Decision: if one table fails, stop everything, or continue with the others and fail at the end?
+    A failing table does not stop the others: tables progress independently (each has its
+    own log rows), and the failed one is retried on the next run. The run still fails at the
+    end, so the exit code and Airflow see it.
+    Stops the Spark session when done: from a notebook, call process_table() instead.
     """
-    raise NotImplementedError
+    tables = get_tables(table_names)  # a typo fails here, before Spark is touched
+    spark = get_spark()
+    try:
+        ensure_log_table(spark)
+        completed = completed_load_ids(spark)  # once per run: every table sees the same loads
+        log.info("%d completed dlt load(s) in landing, %d table(s) to process", len(completed), len(tables))
+
+        merged: dict[str, int] = {}
+        failed: list[str] = []
+        for table in tables:
+            try:
+                merged[table.name] = process_table(spark, table, completed)
+            except Exception:
+                log.exception("%s: FAILED", table.name)
+                failed.append(table.name)
+
+        log.info("Merged %d rows into %d table(s)", sum(merged.values()), len(merged))
+        if failed:
+            raise RuntimeError(f"{len(failed)} table(s) failed: {', '.join(failed)}")
+        return merged
+    finally:
+        spark.stop()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """TODO: --tables (one or more names, default: all), the same as the ingestion CLI."""
-    raise NotImplementedError
+    parser = argparse.ArgumentParser(
+        prog="python -m chowdeck_intelligent_platform.lakehouse.bronze",
+        description="Merge new landing loads (dlt Parquet) into the Iceberg bronze tables.",
+    )
+    parser.add_argument(
+        "--tables",
+        nargs="+",
+        metavar="TABLE",
+        help="only these tables (default: all tables in ingestion/tables.py)",
+    )
+    return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns the process exit code: 0 ok, 1 failed.
 
-    TODO:
-      - logging: move configure_logging() from ingestion/pipeline.py into utils/logging.py
-        and import it here and there (do not copy-paste it)
-      - parse args, run(...) in try/except, log.exception on failure, return 1 / 0
+    Airflow and `make bronze` decide success from this exit code.
     """
-    raise NotImplementedError
+    configure_logging()
+    args = parse_args(argv)
+    try:
+        run(table_names=args.tables)
+    except Exception:
+        log.exception("Bronze failed")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

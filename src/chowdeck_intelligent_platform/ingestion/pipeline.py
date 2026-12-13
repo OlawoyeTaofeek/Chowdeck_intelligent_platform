@@ -25,20 +25,47 @@ import logging
 import sys
 
 import dlt
+import sqlalchemy as sa
 from dlt.common.pipeline import LoadInfo
 from dlt.sources.sql_database import sql_table
-from dlt.common.pendulum import pendulum
 
 from chowdeck_intelligent_platform.ingestion.tables import SOURCE_SCHEMA, SourceTable, get_tables
+from chowdeck_intelligent_platform.utils.logging import configure_logging
 
 PIPELINE_NAME = "chowdeck_postgres_to_landing"  # the identity of the state: do not rename casually
 DATASET_NAME = "app"  # the folder under the bucket: s3://landing/app/...
-LAG_SECONDS = 2 * 60 * 60  # lookback window. TODO: decide, and write down why
+LAG_SECONDS = 2 * 60 * 60  # lookback window, see docs/decisions/002
 INITIAL_VALUE = None  # TODO: the first cursor value (a timezone-aware datetime), or None for everything
 
 # A fixed name, not __name__: under `python -m` __name__ is "__main__", which is outside our
 # package logger, so the messages would miss configure_logging()'s handler.
 log = logging.getLogger("chowdeck_intelligent_platform.ingestion.pipeline")
+
+
+# TIME columns are extracted as text ('08:00:00'), see docs/decisions/006: Spark cannot read
+# Parquet TIME (UNSUPPORTED_TIME_TYPE) and Iceberg's Spark integration cannot write it.
+# Two hooks, because dlt takes the column TYPE from the reflected table and the VALUES from the query.
+class _TimeAsText(sa.Text):
+    """Marks a column that was TIME in Postgres (so the query hook can find it)."""
+
+    cache_ok = True
+
+
+def _time_as_text(table: sa.Table) -> sa.Table:
+    """table_adapter_callback: declare every TIME column as text in dlt's schema."""
+    for column in table.columns:
+        if isinstance(column.type, sa.Time):
+            column.type = _TimeAsText()
+    return table
+
+
+def _cast_time_columns(query, table: sa.Table):
+    """query_adapter_callback: SELECT those columns as ::text, so Postgres sends '08:00:00'."""
+    columns = [
+        sa.cast(c, sa.Text()).label(c.name) if isinstance(c.type, _TimeAsText) else c
+        for c in query.selected_columns
+    ]
+    return query.with_only_columns(*columns)
 
 
 def build_resource(table: SourceTable):
@@ -57,6 +84,8 @@ def build_resource(table: SourceTable):
         backend='pyarrow',
         chunk_size=50_000, 
         reflection_level="full_with_precision",
+        table_adapter_callback=_time_as_text,
+        query_adapter_callback=_cast_time_columns,
         incremental=dlt.sources.incremental(
             cursor_path=table.cursor,
             initial_value=INITIAL_VALUE,
@@ -147,21 +176,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="delete the selected tables' landing files and watermarks, then reload them fully",
     )
     return parser.parse_args(argv)
-
-
-def configure_logging(level: int = logging.INFO) -> None:
-    """Send this project's logs to stderr through its own handler.
-
-    Not logging.basicConfig(): creating a dlt pipeline imports Airflow (installed in this venv),
-    and Airflow's logging setup redirects the ROOT handler into memory, which silently
-    swallowed every log line, errors included. A handler on our package logger is not touched.
-    """
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
-    package_logger = logging.getLogger("chowdeck_intelligent_platform")
-    package_logger.handlers[:] = [handler]
-    package_logger.setLevel(level)
-    package_logger.propagate = False
 
 
 def main(argv: list[str] | None = None) -> int:
