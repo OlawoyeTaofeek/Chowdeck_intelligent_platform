@@ -45,3 +45,6 @@ Thumbs.db
 docker/certs/*.crt
 
 .dlt/secrets.toml
+
+# Private interview preparation (never commit)
+interview/

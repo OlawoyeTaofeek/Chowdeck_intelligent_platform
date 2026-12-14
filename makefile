@@ -132,7 +132,7 @@ erd: ## Redraw the source ERD (docs/erd/*.svg, *.png) - needs Graphviz
 
 GEN := $(UV) python -m $(PKG).data_generation.cli --profile $(PROFILE)
 
-generate: ## Generate + load data, resuming if interrupted (PROFILE=small|dev|full|stress, UNTIL=N to stop after batch N)
+generate: ## Generate + load data, resuming if interrupted (PROFILE=small|dev|large|full|stress, UNTIL=N to stop after batch N)
 	$(GEN) $(if $(UNTIL),--until-batch $(UNTIL))
 
 generate-next: ## Load just the next time batch (one simulated week) - what a scheduler runs (N=2 for more)
@@ -149,8 +149,8 @@ generate-dry: ## Generate and validate in memory only; the database is not touch
 ingest: ## Extract Postgres -> s3://landing with dlt (TABLES="orders customers", FULL_REFRESH=1)
 	$(UV) python -m $(PKG).ingestion.pipeline $(if $(TABLES),--tables $(TABLES)) $(if $(FULL_REFRESH),--full-refresh)
 
-bronze: ## Merge new landing loads into the Iceberg bronze tables (TABLES="..."); needs up-spark
-	$(UV) python -m $(PKG).lakehouse.bronze $(if $(TABLES),--tables $(TABLES))
+bronze: ## Merge new landing loads into the Iceberg bronze tables (TABLES="...", REBUILD=1); needs up-spark
+	$(UV) python -m $(PKG).lakehouse.bronze $(if $(TABLES),--tables $(TABLES)) $(if $(REBUILD),--rebuild)
 
 ##@ Quality
 

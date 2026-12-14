@@ -67,6 +67,7 @@ SIGNUP_CHANNELS = frozenset({"ios", "android", "web"})
 class Profile(str, Enum):
     SMALL = "small"
     DEV = "dev"
+    LARGE = "large"
     FULL = "full"
     STRESS = "stress"
 
@@ -416,6 +417,14 @@ _DEV_PROBLEMS = PipelineProblems(
     ),
 )
 
+_LARGE_PROBLEMS = PipelineProblems(
+    backfill_batches=(12, 36),
+    schema_evolution=(
+        SchemaEvolution(10, "customers", ("city_id", "neighborhood_id")),
+        SchemaEvolution(26, "orders", ("tax_rate", "commission_rate")),
+    ),
+)
+
 _FULL_PROBLEMS = PipelineProblems(
     backfill_batches=(20, 60),
     schema_evolution=(
@@ -444,6 +453,14 @@ PROFILE_DEFAULTS: dict[Profile, dict[str, Any]] = {
         batch_count=52, days_per_batch=7, chunk_size=1_000,
         countries=("NG", "GH", "KE", "ZA"), max_cities_per_country=3,
         problems=_DEV_PROBLEMS,
+    ),
+    # The portfolio profile: half a million real-looking customers in all six markets over a
+    # year, small enough for a laptop (Postgres ~ several GB) and big enough for Spark to matter.
+    Profile.LARGE: dict(
+        volumes=VolumeTargets(500_000, 3_000, 150_000, 3_000_000),
+        batch_count=52, days_per_batch=7, chunk_size=10_000,
+        countries=_ALL_COUNTRIES, max_cities_per_country=None,
+        problems=_LARGE_PROBLEMS,
     ),
     Profile.FULL: dict(
         volumes=VolumeTargets(2_000_000, 5_000, 250_000, 20_000_000),

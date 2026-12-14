@@ -23,8 +23,8 @@ from .catalog import EMAIL_DOMAINS, email_slug, phone_number
 from .config import GenerationConfig
 from .distributions import SIGNUP_HOUR_WEIGHTS, make_rng, sample_time_between, weighted_choice
 from .geography import CityInfo, World
-from .names import person_name
 from .models import Customer
+from .names import person_name
 from .state import GenerationState
 
 ENTITY = "customers"

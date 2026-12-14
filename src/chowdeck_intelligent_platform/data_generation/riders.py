@@ -17,8 +17,8 @@ from .catalog import email_slug, phone_number
 from .config import GenerationConfig
 from .distributions import make_rng, weighted_choice
 from .geography import World
-from .names import person_name
 from .models import Rider
+from .names import person_name
 from .restaurants import supply_schedule
 from .state import GenerationState
 

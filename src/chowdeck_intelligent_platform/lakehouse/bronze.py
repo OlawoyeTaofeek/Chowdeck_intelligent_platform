@@ -364,8 +364,26 @@ def process_table(spark: SparkSession, table: SourceTable, completed: list[str])
     return rows
 
 
-def run(table_names: list[str] | None = None) -> dict[str, int]:
+def drop_tables(spark: SparkSession, tables: list[SourceTable]) -> None:
+    """Forget these tables in bronze: drop the Iceberg tables and their log rows.
+
+    For a rebuild after `ingest --full-refresh`, when the logged load_ids no longer describe
+    landing (docs/decisions/003). Only the given source tables are touched; anything else in
+    the namespace (experiments, other jobs' tables) stays.
+    """
+    for table in tables:
+        spark.sql(f"DROP TABLE IF EXISTS {bronze_table(table)} PURGE")
+    if spark.catalog.tableExists(LOG_TABLE):
+        names = ", ".join(f"'{t.name}'" for t in tables)
+        spark.sql(f"DELETE FROM {LOG_TABLE} WHERE table_name IN ({names})")
+    log.warning("Rebuild: dropped %d bronze table(s) and their log rows", len(tables))
+
+
+def run(table_names: list[str] | None = None, rebuild: bool = False) -> dict[str, int]:
     """Process the selected tables. Returns rows merged per table.
+
+    rebuild=True first drops the selected bronze tables and their log rows, so everything
+    in landing is merged again from scratch.
 
     A failing table does not stop the others: tables progress independently (each has its
     own log rows), and the failed one is retried on the next run. The run still fails at the
@@ -376,6 +394,8 @@ def run(table_names: list[str] | None = None) -> dict[str, int]:
     spark = get_spark()
     try:
         ensure_log_table(spark)
+        if rebuild:
+            drop_tables(spark, tables)
         completed = completed_load_ids(spark)  # once per run: every table sees the same loads
         log.info("%d completed dlt load(s) in landing, %d table(s) to process", len(completed), len(tables))
 
@@ -407,6 +427,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="TABLE",
         help="only these tables (default: all tables in ingestion/tables.py)",
     )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="drop the selected bronze tables and their log rows first, then reload from landing "
+        "(after `ingest --full-refresh`)",
+    )
     return parser.parse_args(argv)
 
 
@@ -418,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     args = parse_args(argv)
     try:
-        run(table_names=args.tables)
+        run(table_names=args.tables, rebuild=args.rebuild)
     except Exception:
         log.exception("Bronze failed")
         return 1
