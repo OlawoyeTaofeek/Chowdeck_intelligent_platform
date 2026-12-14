@@ -247,7 +247,17 @@ def _run(
         records = population_rows + orders.records()
         _validate(config, context, records, finalize=[o.order_id for o in orders.orders])
         if writer is not None:
-            writer.write(records, refresh_as_of=min(end, config.simulation_end))
+            written = writer.write(
+                records,
+                refresh_as_of=config.cutoff(batch_no),
+                batch_no=batch_no,
+                window=(start, config.cutoff(batch_no)),
+                changes=orders.changes,
+                release_schema=batch_no >= (config.problems.schema_release_batch or batch_no + 1),
+            )
+            applied = written.get("changes_applied", 0)
+        else:
+            applied = 0
         context.add_records(population_rows)
 
         counts = {entity: len(new_rows.get(entity, [])) for entity in BATCH_ENTITIES[:5]}
@@ -261,13 +271,14 @@ def _run(
         for entity, count in counts.items():
             state.record_batch(entity, count, bid)
             totals[entity] += count
-        state.set_simulation_time(min(end, config.simulation_end))
+        state.set_simulation_time(config.cutoff(batch_no))
         state.add_checkpoint("last_completed_batch", bid)
         log(
             f"Batch {batch_no:>3}/{config.batch_count} {start:%Y-%m-%d}..{end:%Y-%m-%d}  "
             f"orders {counts['orders']:>7,}  customers +{counts['customers']:,}  "
             f"restaurants +{counts['restaurants']:,}  riders +{counts['riders']:,}  "
-            f"reviews {counts['reviews']:,}  ({time.perf_counter() - t0:.1f}s)"
+            f"reviews {counts['reviews']:,}  changes +{len(orders.changes):,} planned, "
+            f"{applied:,} applied  ({time.perf_counter() - t0:.1f}s)"
         )
 
     if writer is not None:

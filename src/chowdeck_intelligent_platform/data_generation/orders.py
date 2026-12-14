@@ -13,9 +13,12 @@ order the generator plans the whole story first, then turns it into rows:
     outcome  delivered / refunded / cancelled (by customer, restaurant, system,
              rider or support), each with a consistent timeline across the
              order, its payment attempts and its delivery
-    as of    the source is extracted at ``simulation_end``: orders still in
-             flight then are pending / preparing / out_for_delivery, with no
-             future timestamps anywhere
+    as of    each order's story is drawn once (OrderStory), then shown as the
+             database sees it at the END of its batch: orders still in flight
+             are pending / preparing / out_for_delivery. Each later batch in
+             which its rows look different gets a SourceChange (changes.py),
+             applied in that batch with the real updated_at. No future
+             timestamps anywhere.
 
 Pricing formulas (validated by validation.py and the database):
     service_charge = round(subtotal * service_charge_rate)
@@ -29,11 +32,12 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 from .catalog import PAYMENT_METHOD_WEIGHTS, PRICE_SCALES, PROMO_CODES
+from .changes import BACKFILL, DUPLICATE_ORDER, LATE_ARRIVAL, ORDER_LIFECYCLE, SourceChange
 from .config import GenerationConfig
 from .customer_addresses import addresses_by_customer, usable_addresses
 from .deliveries import FAILURE_REASONS, VEHICLE_SPEED_KMH, DeliveryPlan, build_delivery
@@ -41,12 +45,12 @@ from .distributions import (
     ORDER_HOUR_WEIGHTS,
     TimedPool,
     activity_weight,
-    growth_weights,
     make_rng,
     money,
     pick_weighted_day,
     round_to_step,
     split_total,
+    stable_seed,
     weighted_choice,
 )
 from .geography import World, route_km
@@ -64,7 +68,7 @@ from .models import (
     Rider,
 )
 from .order_items import BasketLine, Menu, build_order_items, choose_basket
-from .payments import PaymentAttempt, build_payments, prepaid_attempts, provider_for, with_refund
+from .payments import PaymentAttempt, build_payments, prepaid_attempts, with_refund
 from .reviews import (
     P_RESTAURANT_REVIEW,
     P_RESTAURANT_REVIEW_REFUNDED,
@@ -103,6 +107,8 @@ CUSTOMER_NOTES = (
     "Please don't call, send a text",
 )
 P_SCHEDULED = 0.04
+P_TIP = 0.3  # after the app release that adds tipping
+TIPS_NGN = (100, 200, 200, 300, 500, 500, 1000)
 P_PROMO = 0.12
 P_DEFAULT_ADDRESS = 0.8
 P_SAME_ZONE_RESTAURANT = 0.55
@@ -179,8 +185,16 @@ class Marketplace:
 
 
 def orders_per_batch(config: GenerationConfig) -> list[int]:
-    """Order volume per time batch, rising with ``config.growth``; sums to volumes.orders."""
-    return split_total(config.volumes.orders, growth_weights(config.batch_count, config.growth))
+    """Order volume per time batch; sums to volumes.orders.
+
+    Orders follow the size of the customer base, not the signup rate: signups have density
+    1 + growth * x over the run (x in [0, 1]), so the base at x is x + growth * x**2 / 2.
+    Launch week therefore has a few dozen orders, and orders per customer stay plausible
+    (a separate ramp gave ~7 orders per customer per week in the first weeks).
+    """
+    n, g = config.batch_count, config.growth
+    weights = [x + g * x * x / 2 for x in ((i + 0.5) / n for i in range(n))]
+    return split_total(config.volumes.orders, weights)
 
 
 # =============================================================================
@@ -218,7 +232,9 @@ class OrderPlan:
     updated_at: datetime | None = None
     attempts: list[PaymentAttempt] = field(default_factory=list)
     delivery: DeliveryPlan | None = None
-    reviews: list[ReviewPlan] = field(default_factory=list)
+    review_index: list[int] = field(default_factory=list)  # visible story.reviews
+    rider_tip: Decimal | None = None
+    is_duplicate: bool = False  # the second order of a double tap
 
 
 def _minutes(rng: random.Random, low: float, high: float) -> timedelta:
@@ -331,13 +347,42 @@ def _keep(ts: datetime | None, limit: datetime | None) -> datetime | None:
     return ts if limit is None or ts <= limit else None
 
 
-def _plan_lifecycle(
-    rng: random.Random,
-    market: Marketplace,
-    quality: QualityBook,
-    plan: OrderPlan,
-    as_of: datetime,
-) -> None:
+@dataclass(slots=True)
+class OrderStory:
+    """Everything that will ever happen to one order, whenever we look."""
+
+    outcome: str
+    attempts: list[PaymentAttempt]
+    accepted: datetime | None
+    ready: datetime | None
+    assigned: datetime | None
+    arrived: datetime | None
+    pickup: datetime | None
+    delivered: datetime | None
+    estimated: datetime | None
+    rider: Rider | None
+    final_at: datetime
+    cancelled_by: str | None
+    reason: str | None
+    failure_reason: str | None
+    refund_at: datetime | None
+    refund_share: float | None
+    reviews: list[ReviewPlan]
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancelled_by is not None
+
+    @property
+    def last_event_at(self) -> datetime:
+        times = (self.final_at, self.refund_at, *(r.review_at for r in self.reviews))
+        return max(t for t in times if t is not None)
+
+
+def _plan_story(
+    rng: random.Random, market: Marketplace, quality: QualityBook, plan: OrderPlan
+) -> OrderStory:
+    """Draw the order's whole story once; _apply_cutoff decides what is visible when."""
     restaurant = plan.restaurant
     t0 = plan.ordered_at
     outcome = weighted_choice(rng, OUTCOME_WEIGHTS)
@@ -415,31 +460,93 @@ def _plan_lifecycle(
         )
         delivered = None
 
-    # ---- what is visible at extract time (as_of) -------------------------------
-    finished = final_at <= as_of
+    # ---- refund -------------------------------------------------------------------
+    refund_at = share = None
+    if cancelled and attempts[-1].status == "successful":  # prepaid: money goes back
+        refund_at = final_at + _minutes(rng, 5, 90)
+    elif not cancelled and outcome == "refunded":
+        refund_at = delivered + _minutes(rng, 20, 36 * 60)
+        share = rng.uniform(0.1, 0.5) if rng.random() < 0.45 else None
+
+    # ---- reviews (after delivery, up to two days later) -------------------------------
+    reviews: list[ReviewPlan] = []
+    if not cancelled:
+        late = estimated is not None and delivered > estimated + timedelta(minutes=10)
+        refunded = outcome == "refunded"
+        penalty = (1.0 if late else 0.0) + (1.5 if refunded else 0.0)
+        p_restaurant = P_RESTAURANT_REVIEW_REFUNDED if refunded else P_RESTAURANT_REVIEW
+        targets = []
+        if rng.random() < p_restaurant:
+            targets.append(("restaurant", restaurant.restaurant_id))
+        if rider is not None and rng.random() < P_RIDER_REVIEW:
+            targets.append(("rider", rider.rider_id))
+        for kind, target_id in targets:
+            review_at = delivered + timedelta(minutes=10 + min(2870.0, rng.expovariate(1 / 240)))
+            stars = rating(
+                rng,
+                quality.quality(kind, target_id),
+                penalty if kind == "restaurant" else (1.0 if late else 0.0),
+            )
+            reviews.append(
+                ReviewPlan(kind, target_id, stars, text_for(rng, kind, stars), review_at)
+            )
+
+    return OrderStory(
+        outcome=outcome,
+        attempts=attempts,
+        accepted=accepted,
+        ready=ready,
+        assigned=assigned,
+        arrived=arrived,
+        pickup=pickup,
+        delivered=delivered,
+        estimated=estimated,
+        rider=rider,
+        final_at=final_at,
+        cancelled_by=cancelled_by,
+        reason=reason,
+        failure_reason=failure_reason,
+        refund_at=refund_at,
+        refund_share=share,
+        reviews=reviews,
+    )
+
+
+def _apply_cutoff(story: OrderStory, plan: OrderPlan, as_of: datetime) -> None:
+    """Set the plan's visible state to what the database shows at ``as_of``.
+
+    Pure (no random draws), so the snapshots of one order at different cut-offs
+    are always consistent: a later one only adds what happened in between.
+    """
+    s = story
+    t0 = plan.ordered_at
+    finished = s.final_at <= as_of
     limit = None if finished else as_of
     accepted, ready, assigned, arrived, pickup = (
-        _keep(t, limit) for t in (accepted, ready, assigned, arrived, pickup)
+        _keep(t, limit) for t in (s.accepted, s.ready, s.assigned, s.arrived, s.pickup)
     )
-    if not finished:
-        delivered = None
-    attempts = [a for a in attempts if a.created_at <= as_of] or [
+    delivered = s.delivered if finished else None
+    first = s.attempts[0]
+    attempts = [a for a in s.attempts if a.created_at <= as_of] or [
         PaymentAttempt(
-            method=method, provider=provider_for(rng, method), status="pending", created_at=t0
+            method=first.method, provider=first.provider, status="pending", created_at=t0
         )
     ]
+    refunded_by_now = s.refund_at is not None and s.refund_at <= as_of
 
+    plan.completed_at = plan.cancelled_at = None
+    plan.cancelled_by = plan.cancellation_reason = None
+    status_at = t0  # when the current order status began
     refund_at = None
-    if finished and cancelled:
+    if finished and s.cancelled:
         plan.status = "cancelled"
-        plan.cancelled_at = final_at
-        plan.cancelled_by, plan.cancellation_reason = cancelled_by, reason
+        plan.cancelled_at = s.final_at
+        plan.cancelled_by, plan.cancellation_reason = s.cancelled_by, s.reason
         captured = attempts[-1]
-        if captured.status == "successful":  # prepaid: money goes back
-            when = final_at + _minutes(rng, 5, 90)
-            if when <= as_of:
-                attempts[-1] = with_refund(captured, plan.total_amount, when, None)
-                refund_at = when
+        if captured.status == "successful":
+            if refunded_by_now:
+                attempts[-1] = with_refund(captured, plan.total_amount, s.refund_at, None)
+                refund_at = s.refund_at
         elif captured.method == "cash":
             attempts[-1] = PaymentAttempt(
                 method="cash",
@@ -447,6 +554,7 @@ def _plan_lifecycle(
                 status="failed",
                 created_at=captured.created_at,
                 failure_reason="order_cancelled",
+                status_at=s.final_at,
             )
     elif finished:
         plan.status = "delivered"
@@ -459,46 +567,60 @@ def _plan_lifecycle(
                 created_at=attempts[-1].created_at,
                 paid_at=delivered,
             )
-        if outcome == "refunded":
-            when = delivered + _minutes(rng, 20, 36 * 60)
-            if when <= as_of:
-                share = rng.uniform(0.1, 0.5) if rng.random() < 0.45 else None
-                attempts[-1] = with_refund(attempts[-1], plan.total_amount, when, share)
-                plan.status = "refunded"
-                refund_at = when
-    else:  # still in flight at extract time
-        if accepted is None:
-            plan.status = "pending"
-        elif ready is None:
-            early = as_of < accepted + timedelta(minutes=2) or (
-                plan.scheduled_for is not None
-                and as_of < plan.scheduled_for - timedelta(minutes=60)
-            )
-            plan.status = "accepted" if early else "preparing"
-        elif pickup is None:
-            plan.status = "ready_for_pickup"
+        if refunded_by_now:
+            attempts[-1] = with_refund(attempts[-1], plan.total_amount, s.refund_at, s.refund_share)
+            plan.status = "refunded"
+            refund_at = s.refund_at
+    elif accepted is None:  # still in flight from here on
+        plan.status = "pending"
+    elif ready is None:
+        preparing_from = accepted + timedelta(minutes=2)
+        if plan.scheduled_for is not None:
+            preparing_from = max(preparing_from, plan.scheduled_for - timedelta(minutes=60))
+        if as_of < preparing_from:
+            plan.status, status_at = "accepted", accepted
         else:
-            plan.status = "out_for_delivery"
+            plan.status, status_at = "preparing", preparing_from
+    elif pickup is None:
+        plan.status, status_at = "ready_for_pickup", ready
+    else:
+        plan.status, status_at = "out_for_delivery", pickup
 
     plan.accepted_at, plan.ready_at = accepted, ready
     plan.attempts = attempts
+    plan.updated_at = max(
+        t
+        for t in (
+            t0,
+            accepted,
+            ready,
+            plan.completed_at,
+            plan.cancelled_at,
+            refund_at,
+            status_at,
+        )
+        if t is not None
+    )
 
     # ---- delivery row (exists once the restaurant accepted) ---------------------
+    plan.delivery = None
     if accepted is not None:
         if plan.status in {"delivered", "refunded"}:
-            d_status = "delivered"
-        elif outcome == "delivery_failed" and finished:
-            d_status = "failed"
+            d_status, since = "delivered", delivered
+        elif s.outcome == "delivery_failed" and finished:
+            d_status, since = "failed", s.final_at
         elif plan.status == "cancelled":
-            d_status = "cancelled"
+            d_status, since = "cancelled", s.final_at
         elif assigned is None:
-            d_status = "pending_assignment"
+            d_status, since = "pending_assignment", accepted
         elif pickup is None:
-            d_status = "assigned"
+            d_status, since = "assigned", assigned
+        elif as_of < pickup + timedelta(minutes=3):
+            d_status, since = "picked_up", pickup
         else:
-            d_status = "picked_up" if as_of < pickup + timedelta(minutes=3) else "in_transit"
+            d_status, since = "in_transit", pickup + timedelta(minutes=3)
         plan.delivery = DeliveryPlan(
-            rider_id=rider.rider_id if (rider is not None and assigned is not None) else None,
+            rider_id=s.rider.rider_id if (s.rider is not None and assigned is not None) else None,
             status=d_status,
             distance_km=plan.distance_km,
             created_at=accepted,
@@ -506,47 +628,14 @@ def _plan_lifecycle(
             arrived_at_pickup_at=arrived,
             pickup_at=pickup,
             delivered_at=delivered if d_status == "delivered" else None,
-            estimated_delivery_at=estimated,
-            failure_reason=failure_reason if d_status == "failed" else None,
+            estimated_delivery_at=s.estimated,
+            failure_reason=s.failure_reason if d_status == "failed" else None,
+            status_at=since,
         )
 
-    # ---- reviews ----------------------------------------------------------------------
-    if plan.status in {"delivered", "refunded"} and delivered is not None:
-        late = estimated is not None and delivered > estimated + timedelta(minutes=10)
-        penalty = (1.0 if late else 0.0) + (1.5 if plan.status == "refunded" else 0.0)
-        p_restaurant = (
-            P_RESTAURANT_REVIEW_REFUNDED if plan.status == "refunded" else P_RESTAURANT_REVIEW
-        )
-        targets = []
-        if rng.random() < p_restaurant:
-            targets.append(("restaurant", restaurant.restaurant_id))
-        if rider is not None and rng.random() < P_RIDER_REVIEW:
-            targets.append(("rider", rider.rider_id))
-        for kind, target_id in targets:
-            review_at = delivered + timedelta(minutes=10 + min(2870.0, rng.expovariate(1 / 240)))
-            if review_at > as_of:
-                continue
-            stars = rating(
-                rng,
-                quality.quality(kind, target_id),
-                penalty if kind == "restaurant" else (1.0 if late else 0.0),
-            )
-            plan.reviews.append(
-                ReviewPlan(kind, target_id, stars, text_for(rng, kind, stars), review_at)
-            )
-
-    plan.updated_at = max(
-        t
-        for t in (
-            t0,
-            plan.accepted_at,
-            plan.ready_at,
-            plan.completed_at,
-            plan.cancelled_at,
-            refund_at,
-        )
-        if t is not None
-    )
+    # ---- reviews written by now (indexes into story.reviews keep their ids stable) ----
+    done = plan.status in {"delivered", "refunded"}
+    plan.review_index = [i for i, r in enumerate(s.reviews) if done and r.review_at <= as_of]
 
 
 # =============================================================================
@@ -562,9 +651,19 @@ class OrderBatch:
     payments: list[Payment] = field(default_factory=list)
     deliveries: list[Delivery] = field(default_factory=list)
     reviews: list[Review] = field(default_factory=list)
+    changes: list[SourceChange] = field(default_factory=list)  # applied in later batches
 
     def records(self) -> list:
         return [*self.orders, *self.order_items, *self.payments, *self.deliveries, *self.reviews]
+
+    def add(self, row: Order | Payment | Delivery | Review) -> None:
+        {
+            Order: self.orders,
+            OrderItem: self.order_items,
+            Payment: self.payments,
+            Delivery: self.deliveries,
+            Review: self.reviews,
+        }[type(row)].append(row)
 
 
 def batch_id(batch_no: int) -> str:
@@ -582,11 +681,16 @@ def generate_order_batch(
 ) -> OrderBatch:
     rng = make_rng(config.seed, ENTITY, batch_no)
     start, end = config.batch_bounds(batch_no)
-    as_of = config.simulation_end
     settings = config.customers
 
-    plans: list[OrderPlan] = []
+    release = config.problems.schema_release_batch
+    tips_from = config.batch_bounds(release)[0] if release else None
+    latest = min(end, config.simulation_end) - timedelta(seconds=1)
+
+    plans: list[tuple[OrderPlan, OrderStory]] = []
     for _ in range(order_count):
+        if len(plans) >= order_count:  # duplicates count towards the week's orders
+            break
         for _attempt in range(MAX_SAMPLING_ATTEMPTS):
             at = _order_time(rng, config, start, end)
             picked = _pick_participants(rng, world, market, at)
@@ -618,15 +722,33 @@ def generate_order_batch(
                 minute=(ahead.minute // 15) * 15, second=0, microsecond=0
             ) + timedelta(minutes=15)
         _price(rng, world, plan)
-        _plan_lifecycle(rng, market, quality, plan, as_of)
-        plans.append(plan)
+        if tips_from is not None and at >= tips_from and rng.random() < P_TIP:
+            scale = PRICE_SCALES[restaurant.country_code]
+            plan.rider_tip = round_to_step(rng.choice(TIPS_NGN) * scale.factor, scale.step)
+        plans.append((plan, _plan_story(rng, market, quality, plan)))
 
-    plans.sort(key=lambda p: (p.ordered_at, p.customer.customer_id))
-    return _build_batch(config, world, state, batch_no, plans, rng)
+        if len(plans) < order_count and rng.random() < config.problems.duplicate_order_rate:
+            seconds = timedelta(seconds=rng.uniform(5, 60))
+            twin = replace(plan, ordered_at=min(at + seconds, latest), is_duplicate=True)
+            plans.append((twin, _plan_story(rng, market, quality, twin)))
+
+    plans.sort(key=lambda ps: (ps[0].ordered_at, ps[0].customer.customer_id))
+    return _build_batch(config, world, state, batch_no, plans)
 
 
 def _allocate(state: GenerationState, entity: str, count: int, batch_no: int) -> list[int]:
     return list(state.allocate_ids(entity, count, batch_id(batch_no))) if count else []
+
+
+@dataclass(slots=True)
+class _OrderIds:
+    """IDs for every row the order will EVER have, reserved in its own batch."""
+
+    order: int
+    items: list[int]
+    payments: list[int]  # one per planned attempt
+    delivery: int | None
+    reviews: list[int]  # one per planned review
 
 
 def _build_batch(
@@ -634,102 +756,246 @@ def _build_batch(
     world: World,
     state: GenerationState,
     batch_no: int,
-    plans: list[OrderPlan],
-    rng: random.Random,
+    plans: list[tuple[OrderPlan, OrderStory]],
 ) -> OrderBatch:
     batch = OrderBatch(batch_no)
     if not plans:
         return batch
 
     order_ids = iter(_allocate(state, "orders", len(plans), batch_no))
-    item_ids = iter(_allocate(state, "order_items", sum(len(p.lines) for p in plans), batch_no))
-    payment_ids = iter(_allocate(state, "payments", sum(len(p.attempts) for p in plans), batch_no))
-    delivery_ids = iter(
-        _allocate(state, "deliveries", sum(p.delivery is not None for p in plans), batch_no)
+    item_ids = iter(_allocate(state, "order_items", sum(len(p.lines) for p, _ in plans), batch_no))
+    payment_ids = iter(
+        _allocate(state, "payments", sum(len(s.attempts) for _, s in plans), batch_no)
     )
-    review_ids = iter(_allocate(state, "reviews", sum(len(p.reviews) for p in plans), batch_no))
+    delivery_ids = iter(
+        _allocate(state, "deliveries", sum(s.accepted is not None for _, s in plans), batch_no)
+    )
+    review_ids = iter(_allocate(state, "reviews", sum(len(s.reviews) for _, s in plans), batch_no))
 
-    for plan in plans:
-        order_id = next(order_ids)
-        r = plan.restaurant
-        country = r.country_code
-        city = world.city_by_id[plan.address.city_id]
-        tax = world.tax_by_country[country]
-        service = world.service_charge_by_country[country]
-        commission = world.commission_by_country_tier[(country, r.restaurant_tier)]
-        fee = world.fee_config_by_zone[plan.neighborhood.delivery_zone_id]
-
-        batch.orders.append(
-            Order(
-                order_id=order_id,
-                order_reference=f"CHD-{plan.ordered_at:%y%m%d}-{order_id:08d}",
-                customer_id=plan.customer.customer_id,
-                restaurant_id=r.restaurant_id,
-                order_status=plan.status,
-                order_channel=plan.channel,
-                scheduled_for=plan.scheduled_for,
-                is_scheduled=plan.scheduled_for is not None,
-                subtotal=plan.subtotal,
-                delivery_fee=plan.delivery_fee,
-                service_charge_config_id=service.service_charge_config_id,
-                service_charge_rate=service.percentage_rate,
-                service_charge=plan.service_charge,
-                tax_config_id=tax.tax_config_id,
-                tax_rate=tax.tax_rate,
-                vat_amount=plan.vat_amount,
-                discount_amount=plan.discount_amount,
-                promo_code=plan.promo_code,
-                total_amount=plan.total_amount,
-                restaurant_commission_config_id=commission.restaurant_commission_config_id,
-                commission_rate=commission.commission_rate,
-                vendor_commission_amount=plan.commission_amount,
-                currency=city.country.default_currency,
-                country_code=country,
-                delivery_fee_config_id=fee.delivery_fee_config_id,
-                delivery_address_id=plan.address.customer_address_id,
-                delivery_address=plan.address.address_line,
-                delivery_city_id=plan.address.city_id,
-                delivery_neighborhood_id=plan.address.neighborhood_id,
-                delivery_zone_id=plan.neighborhood.delivery_zone_id,
-                delivery_city=city.city.city_name,
-                delivery_state=city.city.state_region,
-                delivery_latitude=plan.address.latitude,
-                delivery_longitude=plan.address.longitude,
-                customer_note=plan.note,
-                ordered_at=plan.ordered_at,
-                accepted_at=plan.accepted_at,
-                ready_at=plan.ready_at,
-                completed_at=plan.completed_at,
-                cancelled_at=plan.cancelled_at,
-                cancelled_by=plan.cancelled_by,
-                cancellation_reason=plan.cancellation_reason,
-                created_at=plan.ordered_at,
-                updated_at=plan.updated_at,
-            )
+    for plan, story in plans:
+        ids = _OrderIds(
+            order=next(order_ids),
+            items=[next(item_ids) for _ in plan.lines],
+            payments=[next(payment_ids) for _ in story.attempts],
+            delivery=next(delivery_ids) if story.accepted is not None else None,
+            reviews=[next(review_ids) for _ in story.reviews],
         )
-        batch.order_items.extend(
-            build_order_items(
-                order_id, plan.lines, [next(item_ids) for _ in plan.lines], plan.ordered_at
-            )
-        )
-        batch.payments.extend(
-            build_payments(
-                order_id,
-                plan.total_amount,
-                city.country.default_currency,
-                plan.attempts,
-                [next(payment_ids) for _ in plan.attempts],
-                rng,
-            )
-        )
-        if plan.delivery is not None:
-            batch.deliveries.append(build_delivery(next(delivery_ids), order_id, plan.delivery))
-        batch.reviews.extend(
-            build_reviews(
-                order_id,
-                plan.customer.customer_id,
-                plan.reviews,
-                [next(review_ids) for _ in plan.reviews],
-            )
-        )
+        items = build_order_items(ids.order, plan.lines, ids.items, plan.ordered_at)
+        _add_versions(config, world, batch, plan, story, ids, items)
     return batch
+
+
+_PK = {
+    Order: "order_id",
+    OrderItem: "order_item_id",
+    Payment: "payment_id",
+    Delivery: "delivery_id",
+    Review: "review_id",
+}
+
+
+def _key(row: object) -> tuple[str, int]:
+    return type(row).__name__, getattr(row, _PK[type(row)])
+
+
+def _add_versions(
+    config: GenerationConfig,
+    world: World,
+    batch: OrderBatch,
+    plan: OrderPlan,
+    story: OrderStory,
+    ids: _OrderIds,
+    items: list[OrderItem],
+) -> None:
+    """Write the order's rows as of the end of its week, then plan every later change:
+    later weeks in which the rows look different (the order completes, a refund, a review),
+    plus the injected problems (late arrival, duplicate, backfill)."""
+    origin = batch.batch_no
+    late = None if plan.is_duplicate else _late_arrival(config, ids.order, origin)
+    b = origin if late is None else late[0]
+    _apply_cutoff(story, plan, config.cutoff(b))
+    rows = _rows(config, world, plan, story, ids)
+    seen = {_key(r): r for r in rows}  # rows as generated: what later versions are compared to
+    order_key = _key(rows[0])
+    written, last_week = rows[0], b  # the order row as stored, and the week it last changed
+
+    if late is None:
+        batch.order_items.extend(items)
+        for row in rows:
+            batch.add(row)
+        if plan.is_duplicate:  # answer key only: the row is already in this batch
+            batch.changes.append(
+                SourceChange(DUPLICATE_ORDER, "upsert", origin, origin, rows[0].updated_at, rows[0])
+            )
+    else:  # the tablet syncs in week b: every row arrives then, stamped with the sync time
+        sync_at = late[1]
+        for row in [*items, *rows]:
+            synced = replace(row, updated_at=max(row.updated_at, sync_at))
+            batch.changes.append(
+                SourceChange(LATE_ARRIVAL, "upsert", origin, b, synced.updated_at, synced)
+            )
+            if _key(row) == order_key:
+                written = synced
+
+    while b < config.batch_count and story.last_event_at > config.cutoff(b):
+        b += 1
+        floor = config.cutoff(b - 1)
+        _apply_cutoff(story, plan, config.cutoff(b))
+        for row in _rows(config, world, plan, story, ids):
+            key = _key(row)
+            if seen.get(key) == row:
+                continue
+            if row.updated_at <= floor:  # an extract after week b-1 could never see it
+                raise ValueError(f"{key} changes in batch {b} but updated_at {row.updated_at}")
+            batch.changes.append(
+                SourceChange(ORDER_LIFECYCLE, "upsert", origin, b, row.updated_at, row)
+            )
+            seen[key] = row
+            if key == order_key:
+                written, last_week = row, b
+
+    change = _backfill(config, origin, written, last_week)
+    if change is not None:
+        batch.changes.append(change)
+
+
+def _rows(
+    config: GenerationConfig,
+    world: World,
+    plan: OrderPlan,
+    story: OrderStory,
+    ids: _OrderIds,
+) -> list[Order | Payment | Delivery | Review]:
+    """The order's rows (not its items) in the plan's current visible state."""
+    city = world.city_by_id[plan.address.city_id]
+    rows: list[Order | Payment | Delivery | Review] = [_order_row(world, plan, ids.order)]
+    rows.extend(
+        build_payments(
+            ids.order,
+            plan.total_amount,
+            city.country.default_currency,
+            plan.attempts,
+            ids.payments[: len(plan.attempts)],
+            config.seed,
+        )
+    )
+    if plan.delivery is not None:
+        rows.append(build_delivery(ids.delivery, ids.order, plan.delivery))
+    rows.extend(
+        build_reviews(
+            ids.order,
+            plan.customer.customer_id,
+            [story.reviews[i] for i in plan.review_index],
+            [ids.reviews[i] for i in plan.review_index],
+        )
+    )
+    return rows
+
+
+# ---- injected problems (decided per order from the seed, so re-runs pick the same orders) ----
+
+BACKFILL_RUN_AT = timedelta(hours=2)  # the correction job runs Monday 02:00, as one UPDATE
+BACKFILL_RATE_DELTA = Decimal("0.5")  # percentage points of commission that were missing
+BACKFILL_LAG_WEEKS = 4  # finance notices a month after the window closes
+
+
+def _chance(seed: int, *labels: object) -> float:
+    """A uniform number in [0, 1) fixed by (seed, labels)."""
+    return stable_seed(seed, *labels) / 2**64
+
+
+def _late_arrival(
+    config: GenerationConfig, order_id: int, origin: int
+) -> tuple[int, datetime] | None:
+    """Late-arriving data: the restaurant tablet was offline and syncs 1-2 weeks later.
+    Returns (week of the sync, sync time) or None."""
+    seed, rate = config.seed, config.problems.late_arrival_rate
+    if not rate or _chance(seed, LATE_ARRIVAL, order_id) >= rate:
+        return None
+    week = origin + (1 if _chance(seed, LATE_ARRIVAL, "weeks", order_id) < 0.7 else 2)
+    if week > config.batch_count:
+        return None
+    start = config.batch_bounds(week)[0]
+    return week, start + (config.cutoff(week) - start) * _chance(seed, LATE_ARRIVAL, "at", order_id)
+
+
+def _backfill(
+    config: GenerationConfig, origin: int, row: Order, last_week: int
+) -> SourceChange | None:
+    """Backfill: finance re-rates the commission of delivered Nigerian orders placed in the
+    window. One UPDATE statement, so every corrected row gets the same updated_at."""
+    problems = config.problems
+    if (
+        row.country_code != "NG"
+        or row.order_status not in {"delivered", "refunded"}
+        or not row.commission_rate
+    ):
+        return None
+    for week in problems.backfill_batches:
+        window_end = week - BACKFILL_LAG_WEEKS
+        if window_end - problems.backfill_window < origin <= window_end and last_week < week:
+            at = config.batch_bounds(week)[0] + BACKFILL_RUN_AT
+            rate = row.commission_rate + BACKFILL_RATE_DELTA
+            amount = money(row.vendor_commission_amount * rate / row.commission_rate)
+            fixed = replace(
+                row, commission_rate=rate, vendor_commission_amount=amount, updated_at=at
+            )
+            return SourceChange(BACKFILL, "upsert", origin, week, at, fixed)
+    return None
+
+
+def _order_row(world: World, plan: OrderPlan, order_id: int) -> Order:
+    r = plan.restaurant
+    country = r.country_code
+    city = world.city_by_id[plan.address.city_id]
+    tax = world.tax_by_country[country]
+    service = world.service_charge_by_country[country]
+    commission = world.commission_by_country_tier[(country, r.restaurant_tier)]
+    fee = world.fee_config_by_zone[plan.neighborhood.delivery_zone_id]
+    return Order(
+        order_id=order_id,
+        order_reference=f"CHD-{plan.ordered_at:%y%m%d}-{order_id:08d}",
+        customer_id=plan.customer.customer_id,
+        restaurant_id=r.restaurant_id,
+        order_status=plan.status,
+        order_channel=plan.channel,
+        scheduled_for=plan.scheduled_for,
+        is_scheduled=plan.scheduled_for is not None,
+        subtotal=plan.subtotal,
+        delivery_fee=plan.delivery_fee,
+        service_charge_config_id=service.service_charge_config_id,
+        service_charge_rate=service.percentage_rate,
+        service_charge=plan.service_charge,
+        tax_config_id=tax.tax_config_id,
+        tax_rate=tax.tax_rate,
+        vat_amount=plan.vat_amount,
+        discount_amount=plan.discount_amount,
+        promo_code=plan.promo_code,
+        total_amount=plan.total_amount,
+        restaurant_commission_config_id=commission.restaurant_commission_config_id,
+        commission_rate=commission.commission_rate,
+        vendor_commission_amount=plan.commission_amount,
+        currency=city.country.default_currency,
+        country_code=country,
+        delivery_fee_config_id=fee.delivery_fee_config_id,
+        delivery_address_id=plan.address.customer_address_id,
+        delivery_address=plan.address.address_line,
+        delivery_city_id=plan.address.city_id,
+        delivery_neighborhood_id=plan.address.neighborhood_id,
+        delivery_zone_id=plan.neighborhood.delivery_zone_id,
+        delivery_city=city.city.city_name,
+        delivery_state=city.city.state_region,
+        delivery_latitude=plan.address.latitude,
+        delivery_longitude=plan.address.longitude,
+        customer_note=plan.note,
+        ordered_at=plan.ordered_at,
+        accepted_at=plan.accepted_at,
+        ready_at=plan.ready_at,
+        completed_at=plan.completed_at,
+        cancelled_at=plan.cancelled_at,
+        cancelled_by=plan.cancelled_by,
+        cancellation_reason=plan.cancellation_reason,
+        created_at=plan.ordered_at,
+        updated_at=plan.updated_at,
+        rider_tip=plan.rider_tip,
+    )

@@ -11,6 +11,7 @@ A decision is never edited after the fact: if it changes, a new record supersede
 | [004](004-monthly-partitions-for-fact-tables.md) | Monthly partitions for fact tables only | Accepted |
 | [005](005-merge-on-read-for-fact-tables.md) | Merge-on-read for fact tables | Accepted |
 | [006](006-time-columns-extracted-as-text.md) | Postgres TIME columns are extracted as text | Accepted |
+| [007](007-simulated-source-changes-with-answer-key.md) | Simulated source changes, with an answer key | Accepted |
 
 ## Template
 

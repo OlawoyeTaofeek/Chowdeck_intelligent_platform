@@ -32,19 +32,14 @@ from dlt.sources.sql_database import sql_table
 from chowdeck_intelligent_platform.ingestion.tables import SOURCE_SCHEMA, SourceTable, get_tables
 from chowdeck_intelligent_platform.utils.logging import configure_logging
 
-PIPELINE_NAME = "chowdeck_postgres_to_landing"  # the identity of the state: do not rename casually
+PIPELINE_NAME = "chowdeck_postgres_to_landing" 
 DATASET_NAME = "app"  # the folder under the bucket: s3://landing/app/...
 LAG_SECONDS = 2 * 60 * 60  # lookback window, see docs/decisions/002
-INITIAL_VALUE = None  # TODO: the first cursor value (a timezone-aware datetime), or None for everything
+INITIAL_VALUE = None 
 
-# A fixed name, not __name__: under `python -m` __name__ is "__main__", which is outside our
-# package logger, so the messages would miss configure_logging()'s handler.
 log = logging.getLogger("chowdeck_intelligent_platform.ingestion.pipeline")
 
 
-# TIME columns are extracted as text ('08:00:00'), see docs/decisions/006: Spark cannot read
-# Parquet TIME (UNSUPPORTED_TIME_TYPE) and Iceberg's Spark integration cannot write it.
-# Two hooks, because dlt takes the column TYPE from the reflected table and the VALUES from the query.
 class _TimeAsText(sa.Text):
     """Marks a column that was TIME in Postgres (so the query hook can find it)."""
 

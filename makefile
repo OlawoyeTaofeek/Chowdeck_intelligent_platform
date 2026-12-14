@@ -23,7 +23,7 @@ PROFILE ?= small
         up-spark up-lineage up-metadata up-trino up-all spark-sql trino jupyter-token platform-psql \
         migrate migrate-status migrate-plan erd \
         generate generate-next generate-fresh generate-dry \
-        ingest bronze \
+        ingest bronze dq-bronze audit simulate-weekly \
         lint format test check clean
 
 ##@ Setup
@@ -146,11 +146,27 @@ generate-dry: ## Generate and validate in memory only; the database is not touch
 
 ##@ Pipelines
 
+# make exports command-line variables to recipes, and dlt reads an env var FULL_REFRESH as its
+# deprecated alias for dev_mode (a new, timestamped landing dataset on every run). Keep it out.
+unexport FULL_REFRESH
+
 ingest: ## Extract Postgres -> s3://landing with dlt (TABLES="orders customers", FULL_REFRESH=1)
 	$(UV) python -m $(PKG).ingestion.pipeline $(if $(TABLES),--tables $(TABLES)) $(if $(FULL_REFRESH),--full-refresh)
 
 bronze: ## Merge new landing loads into the Iceberg bronze tables (TABLES="...", REBUILD=1); needs up-spark
 	$(UV) python -m $(PKG).lakehouse.bronze $(if $(TABLES),--tables $(TABLES)) $(if $(REBUILD),--rebuild)
+
+dq-bronze: ## Great Expectations checks on bronze; warns, never blocks (TABLES="...", CONTRACT=1 to snapshot columns)
+	$(UV) python -m $(PKG).validation.bronze_dq $(if $(TABLES),--tables $(TABLES)) $(if $(CONTRACT),--write-contract)
+
+audit: ## Check bronze against the generator's answer key (sim.changes) and Postgres row counts
+	$(UV) python -m $(PKG).lakehouse.audit
+
+simulate-weekly: ## Run like production, one week at a time: generate-next, ingest, bronze (WEEKS=4)
+	@for i in $$(seq 1 $(or $(WEEKS),1)); do \
+		echo "=== simulated week $$i of $(or $(WEEKS),1) ==="; \
+		$(GEN) --next 1 && "$(MAKE)" --no-print-directory ingest && "$(MAKE)" --no-print-directory bronze || exit 1; \
+	done
 
 ##@ Quality
 

@@ -358,6 +358,9 @@ class Order:
 
     created_at: datetime
     updated_at: datetime
+    # Added by an app release mid-run (PipelineProblems.schema_release_batch): the column
+    # does not exist in Postgres before that week, and the writer leaves it out until then.
+    rider_tip: Decimal | None = None
 
 
 # =============================================================================

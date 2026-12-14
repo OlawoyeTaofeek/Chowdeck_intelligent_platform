@@ -8,13 +8,11 @@ Two kinds of data, kept strictly apart
 --------------------------------------
 * Source rows (what goes into PostgreSQL) are always valid. They must pass the
   validator in validation.py.
-* Pipeline problems (duplicate events, out-of-order delivery, late arrivals,
-  schema evolution, missing optional fields, failed batches, retries, backfills)
-  are injected later, into the event / landing stream built FROM valid rows.
-  They are never baked into the rows that are validated and loaded.
-
-``PipelineProblems`` only stores the dials. The scenario / incremental / writer
-layers read them.
+* Pipeline problems are realistic source behaviour the downstream pipeline
+  must survive: rows that change after insert, same-timestamp updates... (no hard
+  deletes: they need CDC, which is not built yet). They are injected into PostgreSQL as later changes to valid rows
+  (see changes.py), never as invalid rows, and every one is recorded in the
+  answer key sim.changes. ``PipelineProblems`` holds their rates.
 
 Two different "batch" ideas, two different names
 ------------------------------------------------
@@ -40,7 +38,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -48,7 +46,7 @@ from typing import Any
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-UTC = timezone.utc
+UTC = UTC
 
 # Simulated data ends on this date unless overridden; the start date is derived
 # from the profile's horizon (batch_count * days_per_batch).
@@ -126,55 +124,39 @@ class VolumeTargets:
 
 
 # =============================================================================
-# Pipeline problems (dials only; consumed by the stream / writer layers)
+# Pipeline problems (answer key: sim.changes)
 # =============================================================================
 
 @dataclass(frozen=True, slots=True)
-class SchemaEvolution:
-    """Columns that do not exist in events before ``batch_no``."""
-
-    batch_no: int
-    table: str
-    columns: tuple[str, ...]
-
-    def __post_init__(self) -> None:
-        if self.batch_no < 1:
-            raise ValueError("schema evolution batch_no must be at least 1")
-        if not self.columns:
-            raise ValueError("schema evolution needs at least one column")
-
-
-@dataclass(frozen=True, slots=True)
 class PipelineProblems:
-    duplicate_event_rate: float = 0.01        # event delivered twice
-    out_of_order_rate: float = 0.02           # arrives before an earlier event
-    late_arrival_rate: float = 0.01           # arrives in a later batch
-    late_arrival_max_batches: int = 3
-    missing_optional_field_rate: float = 0.01  # nullable field absent in payload
-    batch_failure_rate: float = 0.03          # batch fails part-way, is retried
-    retry_redelivery_rate: float = 0.02       # rows re-sent by a retry
-    backfill_batches: tuple[int, ...] = ()    # batches reprocessed after the run
-    schema_evolution: tuple[SchemaEvolution, ...] = ()
+    """The pipeline problems the generator injects (answer key: sim.changes).
+
+    late arrival   an order (with its items, payment, delivery) is synced 1-2 weeks late
+    duplicates     a customer double-taps "Place order": a twin order seconds later
+    schema         an app release adds orders.rider_tip at ``schema_release_batch``
+    backfill       at each ``backfill_batches`` week, finance re-rates the commission of
+                   Nigerian orders placed ``backfill_window`` weeks, ending 4 weeks earlier
+
+    Orders also complete / get refunded / get reviewed in later weeks: that is how orders
+    work, not a dial.
+    """
+
+    late_arrival_rate: float = 0.005
+    duplicate_order_rate: float = 0.003
+    schema_release_batch: int | None = None
+    backfill_batches: tuple[int, ...] = ()
+    backfill_window: int = 13
 
     def __post_init__(self) -> None:
-        for name in (
-            "duplicate_event_rate", "out_of_order_rate", "late_arrival_rate",
-            "missing_optional_field_rate", "batch_failure_rate",
-            "retry_redelivery_rate",
-        ):
+        for name in ("late_arrival_rate", "duplicate_order_rate"):
             _check_probability(name, getattr(self, name))
-        if self.late_arrival_max_batches < 1:
-            raise ValueError("late_arrival_max_batches must be at least 1")
+        if self.backfill_window < 1:
+            raise ValueError("backfill_window must be at least 1")
 
     @classmethod
-    def none(cls) -> "PipelineProblems":
-        """A perfectly clean pipeline (useful for tests and baselines)."""
-        return cls(
-            duplicate_event_rate=0.0, out_of_order_rate=0.0, late_arrival_rate=0.0,
-            late_arrival_max_batches=1, missing_optional_field_rate=0.0,
-            batch_failure_rate=0.0, retry_redelivery_rate=0.0,
-            backfill_batches=(), schema_evolution=(),
-        )
+    def none(cls) -> PipelineProblems:
+        """No injected problems (useful for tests and baselines)."""
+        return cls(late_arrival_rate=0.0, duplicate_order_rate=0.0)
 
 
 # =============================================================================
@@ -283,6 +265,10 @@ class GenerationConfig:
         if self.growth < 0:
             raise ValueError("growth must not be negative")
         _check_probability("initial_supply_fraction", self.initial_supply_fraction)
+        release = self.problems.schema_release_batch
+        for batch_no in (*self.problems.backfill_batches, *([release] if release else [])):
+            if not 1 <= batch_no <= self.batch_count:
+                raise ValueError(f"problem batch {batch_no} is outside 1..{self.batch_count}")
 
         # Normalise inputs that commonly arrive as lists / strings (env vars, overrides).
         countries = tuple(dict.fromkeys(c.strip().upper() for c in self.countries))
@@ -294,14 +280,6 @@ class GenerationConfig:
         object.__setattr__(self, "countries", countries)
         object.__setattr__(self, "output_dir", Path(self.output_dir))
 
-        for change in self.problems.schema_evolution:
-            if not 1 <= change.batch_no <= self.batch_count:
-                raise ValueError(
-                    f"schema evolution batch {change.batch_no} is outside 1..{self.batch_count}"
-                )
-        for batch_no in self.problems.backfill_batches:
-            if not 1 <= batch_no <= self.batch_count:
-                raise ValueError(f"backfill batch {batch_no} is outside 1..{self.batch_count}")
 
     # -- timeline -------------------------------------------------------------
 
@@ -341,6 +319,15 @@ class GenerationConfig:
             raise ValueError(f"batch_no must be between 1 and {self.batch_count}")
         start = self.start_at + (batch_no - 1) * self.batch_window
         return start, start + self.batch_window
+
+    def cutoff(self, batch_no: int) -> datetime:
+        """Simulation time once batch ``batch_no`` is loaded (its end, capped at the run end)."""
+        return min(self.batch_bounds(batch_no)[1], self.simulation_end)
+
+    def batch_of(self, at: datetime) -> int:
+        """The batch whose window contains ``at`` (clamped to 1..batch_count)."""
+        index = int((at - self.simulation_start) / self.batch_window) + 1
+        return min(max(index, 1), self.batch_count)
 
     # -- convenient read-only views --------------------------------------------
 
@@ -393,53 +380,22 @@ class GenerationConfig:
 
 _ALL_COUNTRIES = SUPPORTED_COUNTRIES
 
-# Dials are slightly higher on SMALL so problems are easy to see in a tiny run.
+# Rates are higher on SMALL so every problem shows up in a few thousand orders.
 _SMALL_PROBLEMS = PipelineProblems(
-    duplicate_event_rate=0.02,
-    out_of_order_rate=0.03,
     late_arrival_rate=0.02,
-    late_arrival_max_batches=2,
-    missing_optional_field_rate=0.02,
-    batch_failure_rate=0.10,
-    retry_redelivery_rate=0.03,
-    backfill_batches=(4,),
-    schema_evolution=(
-        SchemaEvolution(3, "customers", ("city_id", "neighborhood_id")),
-        SchemaEvolution(6, "orders", ("tax_rate", "commission_rate")),
-    ),
+    duplicate_order_rate=0.02,
+    schema_release_batch=6,
+    backfill_batches=(10,),
+    backfill_window=4,
 )
 
-_DEV_PROBLEMS = PipelineProblems(
-    backfill_batches=(10, 30),
-    schema_evolution=(
-        SchemaEvolution(8, "customers", ("city_id", "neighborhood_id")),
-        SchemaEvolution(20, "orders", ("tax_rate", "commission_rate")),
-    ),
-)
+def _problems(batch_count: int) -> PipelineProblems:
+    """Schema release half-way, backfills at a third and at four fifths of the run."""
+    return PipelineProblems(
+        schema_release_batch=batch_count // 2,
+        backfill_batches=(batch_count // 3, batch_count * 4 // 5),
+    )
 
-_LARGE_PROBLEMS = PipelineProblems(
-    backfill_batches=(12, 36),
-    schema_evolution=(
-        SchemaEvolution(10, "customers", ("city_id", "neighborhood_id")),
-        SchemaEvolution(26, "orders", ("tax_rate", "commission_rate")),
-    ),
-)
-
-_FULL_PROBLEMS = PipelineProblems(
-    backfill_batches=(20, 60),
-    schema_evolution=(
-        SchemaEvolution(15, "customers", ("city_id", "neighborhood_id")),
-        SchemaEvolution(40, "orders", ("tax_rate", "commission_rate")),
-    ),
-)
-
-_STRESS_PROBLEMS = PipelineProblems(
-    backfill_batches=(30, 90),
-    schema_evolution=(
-        SchemaEvolution(20, "customers", ("city_id", "neighborhood_id")),
-        SchemaEvolution(60, "orders", ("tax_rate", "commission_rate")),
-    ),
-)
 
 PROFILE_DEFAULTS: dict[Profile, dict[str, Any]] = {
     Profile.SMALL: dict(
@@ -452,27 +408,29 @@ PROFILE_DEFAULTS: dict[Profile, dict[str, Any]] = {
         volumes=VolumeTargets(10_000, 1_000, 50_000, 500_000),
         batch_count=52, days_per_batch=7, chunk_size=1_000,
         countries=("NG", "GH", "KE", "ZA"), max_cities_per_country=3,
-        problems=_DEV_PROBLEMS,
+        problems=_problems(52),
     ),
-    # The portfolio profile: half a million real-looking customers in all six markets over a
-    # year, small enough for a laptop (Postgres ~ several GB) and big enough for Spark to matter.
+    # The portfolio profile: the company's life from Chowdeck's launch week (Mon 2021-10-04) to
+    # 2026-12-14, 271 weekly batches, half a million customers in all six markets, 4M orders.
+    # Cities launch at their natural spacing (no compression), so cohorts span five years.
     Profile.LARGE: dict(
-        volumes=VolumeTargets(500_000, 3_000, 150_000, 3_000_000),
-        batch_count=52, days_per_batch=7, chunk_size=10_000,
+        volumes=VolumeTargets(500_000, 3_000, 150_000, 4_000_000),
+        end_date=date(2026, 12, 14),
+        batch_count=271, days_per_batch=7, chunk_size=10_000,
         countries=_ALL_COUNTRIES, max_cities_per_country=None,
-        problems=_LARGE_PROBLEMS,
+        problems=_problems(271),
     ),
     Profile.FULL: dict(
         volumes=VolumeTargets(2_000_000, 5_000, 250_000, 20_000_000),
         batch_count=104, days_per_batch=7, chunk_size=10_000,
         countries=_ALL_COUNTRIES, max_cities_per_country=None,
-        problems=_FULL_PROBLEMS,
+        problems=_problems(104),
     ),
     Profile.STRESS: dict(
         volumes=VolumeTargets(10_000_000, 20_000, 1_000_000, 50_000_000),
         batch_count=156, days_per_batch=7, chunk_size=50_000,
         countries=_ALL_COUNTRIES, max_cities_per_country=None,
-        problems=_STRESS_PROBLEMS,
+        problems=_problems(156),
     ),
 }
 

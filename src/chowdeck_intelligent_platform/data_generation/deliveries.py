@@ -39,6 +39,7 @@ class DeliveryPlan:
     delivered_at: datetime | None
     estimated_delivery_at: datetime | None
     failure_reason: str | None
+    status_at: datetime | None = None  # when the current status began
 
 
 def build_delivery(delivery_id: int, order_id: int, plan: DeliveryPlan) -> Delivery:
@@ -50,6 +51,7 @@ def build_delivery(delivery_id: int, order_id: int, plan: DeliveryPlan) -> Deliv
             plan.arrived_at_pickup_at,
             plan.pickup_at,
             plan.delivered_at,
+            plan.status_at,
         )
         if t is not None
     )

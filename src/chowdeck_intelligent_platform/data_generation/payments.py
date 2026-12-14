@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from .catalog import PAYMENT_FAILURE_REASONS, PAYMENT_PROVIDERS
-from .distributions import money, weighted_choice
+from .distributions import money, stable_seed, weighted_choice
 from .models import Payment
 
 P_RETRY_AFTER_FAILURE = 0.06
@@ -35,6 +35,7 @@ class PaymentAttempt:
     failure_reason: str | None = None
     refunded_amount: Decimal = Decimal("0.00")
     refunded_at: datetime | None = None
+    status_at: datetime | None = None  # a status change with no timestamp column of its own
 
 
 def provider_for(rng: random.Random, method: str) -> str | None:
@@ -99,12 +100,16 @@ def build_payments(
     currency: str,
     attempts: list[PaymentAttempt],
     ids: range | list[int],
-    rng: random.Random,
+    seed: int,
 ) -> list[Payment]:
+    """Payment rows. transaction_ref is derived from the payment id, so every
+    version of a row (pending, paid, refunded) carries the same reference."""
     payments = []
     for number, (payment_id, attempt) in enumerate(zip(ids, attempts, strict=True), start=1):
         updated_at = max(
-            t for t in (attempt.created_at, attempt.paid_at, attempt.refunded_at) if t is not None
+            t
+            for t in (attempt.created_at, attempt.paid_at, attempt.refunded_at, attempt.status_at)
+            if t is not None
         )
         payments.append(
             Payment(
@@ -118,7 +123,7 @@ def build_payments(
                 refunded_amount=money(attempt.refunded_amount),
                 currency=currency,
                 transaction_ref=(
-                    f"TX-{payment_id:010d}-{rng.randrange(16**6):06X}"
+                    f"TX-{payment_id:010d}-{stable_seed(seed, 'tx', payment_id) % 16**6:06X}"
                     if attempt.method != "cash"
                     else None
                 ),
