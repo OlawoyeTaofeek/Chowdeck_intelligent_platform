@@ -2,7 +2,8 @@
 
 How the Chowdeck Intelligence Platform is put together, why each piece is there, and why it was
 chosen over the obvious alternatives. For a guided tour of every container and command, see
-[what-we-have-built.md](what-we-have-built.md); for individual decisions, see the
+[what-we-have-built.md](what-we-have-built.md); for KPIs, the gold star schema and ML datasets,
+see [data-model.md](data-model.md); for individual decisions, see the
 [decision records](decisions/README.md).
 
 > Status date: 2026-12-14. **Built** = running and verified. **Planned** = designed, not built yet.
