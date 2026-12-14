@@ -19,11 +19,13 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from .catalog import (
+    BRAND_SHARE,
     FEMALE_FIRST_NAMES,
     LAST_NAMES,
     MALE_FIRST_NAMES,
     NAME_PARTS,
     PRICE_SCALES,
+    RESTAURANT_BRANDS,
     RESTAURANT_NAME_PATTERNS,
     cuisine_weights,
     email_slug,
@@ -99,6 +101,28 @@ def _name(rng: random.Random, cuisine: str, country: str) -> str:
     return pattern.format(n=person, p=rng.choice(NAME_PARTS))
 
 
+def _brand_branch(
+    rng: random.Random, country: str, neighborhood: str, taken: set[str]
+) -> tuple[str, str] | None:
+    """(branch name, cuisine) of a real brand not yet in this neighborhood, or None.
+
+    None in (1 - BRAND_SHARE) of calls, when the market has no brands, or when every brand
+    already has a branch here: the caller then makes one of our own fictional kitchens.
+    The business_name stays a local company: branches are run by franchisees.
+    """
+    if rng.random() >= BRAND_SHARE:
+        return None
+    options = [
+        ((brand, cuisine), weight)
+        for brand, cuisine, weight in RESTAURANT_BRANDS.get(country, ())
+        if f"{brand} {neighborhood}" not in taken
+    ]
+    if not options:
+        return None
+    brand, cuisine = weighted_choice(rng, options)
+    return f"{brand} {neighborhood}", cuisine
+
+
 def _registration_number(rng: random.Random, country: str) -> str | None:
     if rng.random() < 0.12:
         return None
@@ -117,15 +141,21 @@ def generate_restaurants(
 
     ids = state.allocate_ids(ENTITY, len(schedule), POPULATION_BATCH_ID)
     restaurants: list[Restaurant] = []
+    branches: set[str] = set()  # one branch per brand per neighborhood
 
     for restaurant_id, (created_at, city) in zip(ids, schedule, strict=True):
         country = city.city.country_code
-        cuisine = weighted_choice(rng, cuisine_weights(country))
-        name = _name(rng, cuisine, country)
+        neighborhood = rng.choice(city.neighborhoods)
+        branch = _brand_branch(rng, country, neighborhood.neighborhood_name, branches)
+        if branch:
+            name, cuisine = branch
+            branches.add(name)
+        else:
+            cuisine = weighted_choice(rng, cuisine_weights(country))
+            name = _name(rng, cuisine, country)
         tier = weighted_choice(rng, TIER_WEIGHTS)
         commission = world.commission_by_country_tier[(country, tier)]
         status = weighted_choice(rng, STATUS_WEIGHTS)
-        neighborhood = rng.choice(city.neighborhoods)
         latitude, longitude = scatter(rng, neighborhood.latitude, neighborhood.longitude, 1.2)
         scale = PRICE_SCALES[country]
         min_order = (

@@ -19,17 +19,11 @@ import random
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from .catalog import (
-    EMAIL_DOMAINS,
-    FEMALE_FIRST_NAMES,
-    LAST_NAMES,
-    MALE_FIRST_NAMES,
-    email_slug,
-    phone_number,
-)
+from .catalog import EMAIL_DOMAINS, email_slug, phone_number
 from .config import GenerationConfig
 from .distributions import SIGNUP_HOUR_WEIGHTS, make_rng, sample_time_between, weighted_choice
 from .geography import CityInfo, World
+from .names import person_name
 from .models import Customer
 from .state import GenerationState
 
@@ -57,18 +51,19 @@ class _Draft:
     customer_status: str
 
 
-def _gender_and_first_name(
-    rng: random.Random, config: GenerationConfig, country: str
-) -> tuple[str | None, str]:
+def _gender_and_name(
+    rng: random.Random, config: GenerationConfig, country: str, city: str
+) -> tuple[str | None, str, str]:
+    """(gender, first_name, last_name); both names from one ethnic group (names.py)."""
     settings = config.customers
     is_female = rng.random() < 0.5
-    first = rng.choice((FEMALE_FIRST_NAMES if is_female else MALE_FIRST_NAMES)[country])
+    first, last = person_name(rng, country, city, is_female)
     roll = rng.random()
     if roll < settings.p_gender_null:
-        return None, first
+        return None, first, last
     if roll < settings.p_gender_null + settings.p_gender_other:
-        return rng.choice(("other", "prefer_not_to_say")), first
-    return ("female" if is_female else "male"), first
+        return rng.choice(("other", "prefer_not_to_say")), first, last
+    return ("female" if is_female else "male"), first, last
 
 
 def _date_of_birth(
@@ -143,8 +138,7 @@ def generate_customers(
         signup_at = max(signup_at, city.launch_at)
         country = city.city.country_code
 
-        gender, first = _gender_and_first_name(rng, config, country)
-        last = rng.choice(LAST_NAMES[country])
+        gender, first, last = _gender_and_name(rng, config, country, city.city.city_name)
         dob = _date_of_birth(rng, config, signup_at)
 
         neighborhood_id = None

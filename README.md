@@ -6,6 +6,12 @@ The project is designed to simulate how a modern data platform could ingest, val
 
 The platform starts as a fully reproducible **local environment** and progressively evolves toward cloud-native architectures using technologies such as **AWS, Snowflake, Databricks, Kafka, Debezium, Spark, dbt, Airflow, and AI agents**.
 
+> **All data in this project is synthetic.** Restaurant branches carry the names of real brands
+> (Chicken Republic, KFC, Java House, Nando's, ...) to make the data feel familiar, but every
+> order, price, rating and review attached to them is randomly generated. Nothing here reflects
+> the real performance, menus or customers of any business. This project is not affiliated
+> with Chowdeck or any of the brands named.
+
 ---
 
 ## Table of Contents

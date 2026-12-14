@@ -13,10 +13,11 @@ import random
 import string
 from datetime import timedelta
 
-from .catalog import FEMALE_FIRST_NAMES, LAST_NAMES, MALE_FIRST_NAMES, email_slug, phone_number
+from .catalog import email_slug, phone_number
 from .config import GenerationConfig
 from .distributions import make_rng, weighted_choice
 from .geography import World
+from .names import person_name
 from .models import Rider
 from .restaurants import supply_schedule
 from .state import GenerationState
@@ -73,8 +74,7 @@ def generate_riders(config: GenerationConfig, world: World, state: GenerationSta
     for rider_id, (joined_at, city) in zip(ids, schedule, strict=True):
         country = city.city.country_code
         is_female = rng.random() < 0.08
-        first = rng.choice((FEMALE_FIRST_NAMES if is_female else MALE_FIRST_NAMES)[country])
-        last = rng.choice(LAST_NAMES[country])
+        first, last = person_name(rng, country, city.city.city_name, is_female)
         phone = phone_number(rng, country)
         while phone in phones:
             phone = phone_number(rng, country)
