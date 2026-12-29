@@ -129,8 +129,9 @@ def to_rows(table: SourceTable, result: ExpectationSuiteValidationResult, run_id
     for r in result.results:
         # TODO: read r.expectation_config.type, r.expectation_config.kwargs.get("column"),
         #       r.success, r.result.get("unexpected_count"), r.result.get("observed_value"),
-        #       r.exception_info.get("raised_exception")
-        #       GX does NOT raise on a missing column: raised_exception -> ERROR, not WARN.
+        #       and whether the check crashed (see check_crashed() in notebooks/002_data_quality.ipynb):
+        #       GX does NOT raise on a missing column, and raised_exception can sit at the top of
+        #       r.exception_info OR one level down under a metric id. Crashed -> ERROR, not WARN.
         #       Store observed_value as a string (it can be a list, a number or a date).
         pass
     return rows

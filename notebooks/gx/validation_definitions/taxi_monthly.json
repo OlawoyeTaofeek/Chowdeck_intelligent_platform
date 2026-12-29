@@ -1,0 +1,22 @@
+{
+  "data": {
+    "asset": {
+      "id": "ea00f07d-700c-4fd0-b7c8-a950d841b60d",
+      "name": "trips_csv"
+    },
+    "batch_definition": {
+      "id": "f463c33c-75a5-4acb-9e8c-f3a7bed84d8d",
+      "name": "by_month"
+    },
+    "datasource": {
+      "id": "e0774322-0ea8-4fb8-b66e-f78df8a76c8b",
+      "name": "taxi_files"
+    }
+  },
+  "id": "1868d465-f02b-4334-acd7-6ba927bb0185",
+  "name": "taxi_monthly",
+  "suite": {
+    "id": "e80ebad5-eb21-499b-8127-405a6e1af1bf",
+    "name": "taxi_trips"
+  }
+}

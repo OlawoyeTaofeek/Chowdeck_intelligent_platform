@@ -1,0 +1,39 @@
+{
+  "expectations": [
+    {
+      "id": "2dad18d3-6181-46bb-a4ef-27727d6b0329",
+      "kwargs": {
+        "column": "order_id"
+      },
+      "meta": {},
+      "severity": "critical",
+      "type": "expect_column_values_to_not_be_null"
+    },
+    {
+      "id": "dc28765c-45f0-4f39-94c5-25fcc02a34ea",
+      "kwargs": {
+        "column": "order_id"
+      },
+      "meta": {},
+      "severity": "critical",
+      "type": "expect_column_values_to_be_unique"
+    },
+    {
+      "id": "b7d95662-5e4c-490c-8f40-c457adc2fb9d",
+      "kwargs": {
+        "column": "commission_rate",
+        "max_value": 0.3,
+        "min_value": 0.0
+      },
+      "meta": {},
+      "severity": "warning",
+      "type": "expect_column_values_to_be_between"
+    }
+  ],
+  "id": "4c660fe4-90e7-4386-bd83-c3cddc8a3698",
+  "meta": {
+    "great_expectations_version": "1.25.0"
+  },
+  "name": "pg_orders_incremental",
+  "notes": null
+}

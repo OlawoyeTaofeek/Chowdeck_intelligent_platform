@@ -48,3 +48,6 @@ docker/certs/*.crt
 
 # Private interview preparation (never commit)
 interview/
+
+# Great Expectations course scratch data (notebooks/002_data_quality.ipynb)
+notebooks/gx_lab/

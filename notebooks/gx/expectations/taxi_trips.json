@@ -1,0 +1,65 @@
+{
+  "expectations": [
+    {
+      "id": "d82f6c26-f4c3-41f1-9f23-2aa4df003054",
+      "kwargs": {
+        "column": "trip_id"
+      },
+      "meta": {},
+      "severity": "critical",
+      "type": "expect_column_values_to_be_unique"
+    },
+    {
+      "id": "a0a0b5e8-30cd-4a05-bbfa-6f77ebd04f11",
+      "kwargs": {
+        "column": "passenger_count",
+        "mostly": 0.99
+      },
+      "meta": {},
+      "severity": "warning",
+      "type": "expect_column_values_to_not_be_null"
+    },
+    {
+      "id": "aa3a491f-ba5d-45c0-8cb8-02782db43f4c",
+      "kwargs": {
+        "column": "fare",
+        "max_value": 500.0,
+        "min_value": 0.0
+      },
+      "meta": {
+        "dimension": "validity"
+      },
+      "severity": "warning",
+      "type": "expect_column_values_to_be_between"
+    },
+    {
+      "id": "561aada5-1583-4c1c-87e3-0ca8e651fe71",
+      "kwargs": {
+        "column": "payment_type",
+        "value_set": [
+          "card",
+          "cash"
+        ]
+      },
+      "meta": {},
+      "severity": "warning",
+      "type": "expect_column_values_to_be_in_set"
+    },
+    {
+      "id": "62740ffb-7ad9-46a4-b910-8bb3e748690d",
+      "kwargs": {
+        "column_A": "dropoff_at",
+        "column_B": "pickup_at"
+      },
+      "meta": {},
+      "severity": "critical",
+      "type": "expect_column_pair_values_a_to_be_greater_than_b"
+    }
+  ],
+  "id": "e80ebad5-eb21-499b-8127-405a6e1af1bf",
+  "meta": {
+    "great_expectations_version": "1.25.0"
+  },
+  "name": "taxi_trips",
+  "notes": null
+}
